@@ -10,9 +10,23 @@
 #include <linux/pinctrl/pinctrl-state.h>
 #include <linux/delay.h>
 #include <linux/clk.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
 
 #define ULPI_HSIC_CFG		0x30
 #define ULPI_HSIC_IO_CAL	0x33
+
+/*
+ * On APQ8064 the HSIC strobe and data lines are ordinary TLMM GPIOs, and
+ * their pads have to be put in 1.2 V (LV) mode by hand. Offsets are from
+ * the start of the "qcom,pad-ctl" syscon, TLMM + 0x20c0.
+ */
+#define HSIC_STROBE_PAD_CTL	0x0
+#define HSIC_DATA_PAD_CTL	0x4
+#define HSIC_CAL_PAD_CTL	0x8
+#define HSIC_CAL_PAD_LV_MODE	0x04
+/* LV_MODE = 1, DCC = 2, as the downstream kernel programs them */
+#define HSIC_GPIO_PAD_VAL	0x0a0aaa10
 
 struct qcom_usb_hsic_phy {
 	struct ulpi *ulpi;
@@ -21,6 +35,7 @@ struct qcom_usb_hsic_phy {
 	struct clk *phy_clk;
 	struct clk *cal_clk;
 	struct clk *cal_sleep_clk;
+	struct regmap *pad_ctl;
 };
 
 static int qcom_usb_hsic_phy_power_on(struct phy *phy)
@@ -42,6 +57,13 @@ static int qcom_usb_hsic_phy_power_on(struct phy *phy)
 	if (ret)
 		goto err_sleep;
 
+	if (uphy->pad_ctl) {
+		ret = regmap_write(uphy->pad_ctl, HSIC_CAL_PAD_CTL,
+				   HSIC_CAL_PAD_LV_MODE);
+		if (ret)
+			goto err_ulpi;
+	}
+
 	/* Set periodic calibration interval to ~2.048sec in HSIC_IO_CAL_REG */
 	ret = ulpi_write(ulpi, ULPI_HSIC_IO_CAL, 0xff);
 	if (ret)
@@ -62,6 +84,16 @@ static int qcom_usb_hsic_phy_power_on(struct phy *phy)
 	ret = pinctrl_select_state(uphy->pctl, pins_default);
 	if (ret)
 		goto err_ulpi;
+
+	if (uphy->pad_ctl) {
+		ret = regmap_write(uphy->pad_ctl, HSIC_STROBE_PAD_CTL,
+				   HSIC_GPIO_PAD_VAL);
+		if (!ret)
+			ret = regmap_write(uphy->pad_ctl, HSIC_DATA_PAD_CTL,
+					   HSIC_GPIO_PAD_VAL);
+		if (ret)
+			goto err_ulpi;
+	}
 
 	 /* Enable HSIC mode in HSIC_CFG register */
 	ret = ulpi_write(ulpi, ULPI_SET(ULPI_HSIC_CFG), 0x01);
@@ -128,6 +160,11 @@ static int qcom_usb_hsic_phy_probe(struct ulpi *ulpi)
 	uphy->cal_sleep_clk = clk = devm_clk_get(&ulpi->dev, "cal_sleep");
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
+
+	uphy->pad_ctl = syscon_regmap_lookup_by_phandle_optional(
+						ulpi->dev.of_node, "qcom,pad-ctl");
+	if (IS_ERR(uphy->pad_ctl))
+		return PTR_ERR(uphy->pad_ctl);
 
 	uphy->phy = devm_phy_create(&ulpi->dev, ulpi->dev.of_node,
 				    &qcom_usb_hsic_phy_ops);
