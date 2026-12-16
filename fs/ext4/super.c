@@ -1817,6 +1817,8 @@ static const struct fs_parameter_spec ext4_param_specs[] = {
 						Opt_debug_want_extra_isize),
 	fsparam_flag	("mblk_io_submit",	Opt_removed),
 	fsparam_flag	("nomblk_io_submit",	Opt_removed),
+	/* Samsung vendor kernels; the stock Galaxy fstabs pass it for /efs */
+	fsparam_flag	("no_sehash_xattr",	Opt_removed),
 	fsparam_flag	("block_validity",	Opt_block_validity),
 	fsparam_flag	("noblock_validity",	Opt_noblock_validity),
 	fsparam_u32	("inode_readahead_blks",
