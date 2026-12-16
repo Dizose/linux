@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/qcom/qcom,mdm9215-ext-modem.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm external MDM9x15 modem on HSIC
+
+maintainers:
+  - TODO Maintainer <todo@example.com>
+
+description:
+  Power, reset and status lines of an external MDM9x15 modem attached to
+  an APQ8064 over HSIC. The modem's boot loader enumerates on the HSIC
+  port and receives its images from userspace.
+
+properties:
+  compatible:
+    const: qcom,mdm9215-ext-modem
+
+  ap2mdm-status-gpios:
+    maxItems: 1
+    description: Raised by the AP while it wants the modem running.
+
+  ap2mdm-errfatal-gpios:
+    maxItems: 1
+
+  ap2mdm-wakeup-gpios:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description: Modem PON reset.
+
+  mdm2ap-status-gpios:
+    maxItems: 1
+    description: Raised by the modem once its OS runs.
+
+  mdm2ap-errfatal-gpios:
+    maxItems: 1
+
+  mdm2ap-pblrdy-gpios:
+    maxItems: 1
+    description: Raised by the modem boot loader once it waits for images.
+
+  qcom,usb-host:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The HSIC host controller, restarted when the modem
+      re-enumerates.
+
+required:
+  - compatible
+  - ap2mdm-status-gpios
+  - ap2mdm-errfatal-gpios
+  - ap2mdm-wakeup-gpios
+  - reset-gpios
+  - mdm2ap-status-gpios
+  - mdm2ap-errfatal-gpios
+
+additionalProperties: true
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    modem {
+        compatible = "qcom,mdm9215-ext-modem";
+        ap2mdm-status-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
+        ap2mdm-errfatal-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+        ap2mdm-wakeup-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+        reset-gpios = <&tlmm 27 GPIO_ACTIVE_LOW>;
+        mdm2ap-status-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+        mdm2ap-errfatal-gpios = <&tlmm 19 GPIO_ACTIVE_HIGH>;
+        mdm2ap-pblrdy-gpios = <&tlmm 31 GPIO_ACTIVE_HIGH>;
+        qcom,usb-host = <&usb2>;
+    };

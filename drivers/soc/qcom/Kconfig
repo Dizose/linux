@@ -26,6 +26,16 @@ config QCOM_COMMAND_DB
 	  resource on a RPM-hardened platform must use this database to get
 	  SoC specific identifier and information for the shared resources.
 
+config QCOM_EXT_MDM
+	tristate "Qualcomm external MDM9x15 modem control"
+	depends on OF && GPIOLIB
+	help
+	  Power, reset and status handling for an external Qualcomm MDM9x15
+	  modem attached over HSIC, as found on APQ8064 "Fusion 3" phones
+	  such as the Samsung Galaxy S4 GT-I9505. The modem firmware has to
+	  be sent by userspace over the Sahara protocol once the modem's
+	  boot loader shows up on USB.
+
 config QCOM_GENI_SE
 	tristate "QCOM GENI Serial Engine Driver"
 	depends on ARCH_QCOM || COMPILE_TEST
