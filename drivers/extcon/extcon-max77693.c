@@ -953,6 +953,16 @@ static int max77693_muic_chg_handler(struct max77693_muic_info *info)
 		}
 		break;
 	case MAX77693_CHARGER_TYPE_DOWNSTREAM_PORT:
+		/*
+		 * A charging downstream port (most PC ports today) carries
+		 * data too: route D+/D- to the AP and report the USB cable,
+		 * or the UDC never sees VBUS and the host fails enumeration.
+		 */
+		ret = max77693_muic_set_path(info, info->path_usb, attached);
+		if (ret < 0)
+			return ret;
+
+		extcon_set_state_sync(info->edev, EXTCON_USB, attached);
 		extcon_set_state_sync(info->edev, EXTCON_CHG_USB_CDP,
 					attached);
 		break;
