@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config IIO_SAMSUNG_SSP_I2C
+	tristate "Samsung SSP sensor hub over I2C (Galaxy S4)"
+	depends on I2C
+	depends on GPIOLIB
+	select IIO_BUFFER
+	select IIO_KFIFO_BUF
+	help
+	  Driver for the Samsung SSP sensor hub found on the Galaxy S4
+	  (jflte) and Galaxy S4 Active. The hub is a microcontroller that
+	  owns the accelerometer, gyroscope, magnetometer, barometer, light,
+	  proximity and humidity sensors; each one is exposed as an IIO
+	  device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called samsung-ssp-i2c.
