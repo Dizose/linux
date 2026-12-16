@@ -208,6 +208,24 @@
 	};
 
 	/*
+	 * MDM9215 LTE modem on the HSIC port. GPIO numbers from
+	 * devices-8064.c downstream (MSM_HSIC_GPIO_REV06 boards).
+	 */
+	modem {
+		compatible = "qcom,mdm9215-ext-modem";
+		ap2mdm-status-gpios = <&tlmm_pinmux 48 GPIO_ACTIVE_HIGH>;
+		ap2mdm-errfatal-gpios = <&tlmm_pinmux 18 GPIO_ACTIVE_HIGH>;
+		ap2mdm-wakeup-gpios = <&tlmm_pinmux 35 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm_pinmux 27 GPIO_ACTIVE_LOW>;
+		mdm2ap-status-gpios = <&tlmm_pinmux 49 GPIO_ACTIVE_HIGH>;
+		mdm2ap-errfatal-gpios = <&tlmm_pinmux 19 GPIO_ACTIVE_HIGH>;
+		mdm2ap-pblrdy-gpios = <&tlmm_pinmux 31 GPIO_ACTIVE_HIGH>;
+		qcom,usb-host = <&usb2>;
+		pinctrl-0 = <&mdm_default_state>;
+		pinctrl-names = "default";
+	};
+
+	/*
 	 * Capacitive menu/back keys. Board revisions before 9 had SCL on
 	 * GPIO 34, which retail boards use for the IR FPGA clock instead.
 	 */
@@ -1387,6 +1405,22 @@
 		bias-pull-down;
 	};
 
+	mdm_default_state: mdm-default-state {
+		ap2mdm-pins {
+			pins = "gpio18", "gpio27", "gpio35", "gpio48";
+			function = "gpio";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		mdm2ap-pins {
+			pins = "gpio19", "gpio31", "gpio49";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
 	gsbi6_uart_pin_a: gsbi6-uart-pin-active-state {
 		rts-pins {
 			pins = "gpio17";
@@ -1441,6 +1475,10 @@
 		input-enable;
 		bias-disable;
 	};
+};
+
+&usb2 {
+	status = "okay";
 };
 
 &usb_hs1_phy {
