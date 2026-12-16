@@ -141,7 +141,8 @@ static int qcom_usb_hs_phy_power_on(struct phy *phy)
 	if (ret)
 		goto err_3p3;
 
-	for (seq = uphy->init_seq; seq->addr; seq++) {
+	/* The table ends in {0, 0}; offset 0 itself is a valid register. */
+	for (seq = uphy->init_seq; seq->addr || seq->val; seq++) {
 		ret = ulpi_write(ulpi, ULPI_EXT_VENDOR_SPECIFIC + seq->addr,
 				 seq->val);
 		if (ret)

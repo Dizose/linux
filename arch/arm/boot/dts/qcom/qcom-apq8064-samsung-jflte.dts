@@ -1497,6 +1497,14 @@
        v3p3-supply = <&pm8921_l3>;
        v1p8-supply = <&pm8921_l4>;
        extcon = <&muic>;
+       /*
+        * Tuning from the downstream board-jf_eur.c phy_init_seq (ULPI
+        * 0x80-0x83): VBUS/disconnect thresholds, DC level, pre-emphasis
+        * and rise/fall, source impedance. The data lines go through the
+        * MAX77693 MUIC switch, and without this the PC fails to
+        * enumerate (descriptor request / port reset errors).
+        */
+       qcom,init-seq = /bits/ 8 <0x0 0x44 0x1 0x6f 0x2 0x3c 0x3 0x17>;
 };
 
 &usb1 {
