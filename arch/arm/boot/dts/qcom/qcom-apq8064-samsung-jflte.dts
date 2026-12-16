@@ -223,6 +223,9 @@
 		qcom,usb-host = <&usb2>;
 		pinctrl-0 = <&mdm_default_state>;
 		pinctrl-names = "default";
+
+		/* Off until the HSIC host probes (-EBUSY on first tests). */
+		status = "disabled";
 	};
 
 	/*
@@ -1486,7 +1489,8 @@
 };
 
 &usb2 {
-	status = "okay";
+	/* HSIC to the MDM9215: probe fails with -EBUSY, keep off for now. */
+	status = "disabled";
 };
 
 &usb_hs1_phy {
