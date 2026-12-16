@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/samsung,jflte-sensorhub.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung SSP sensor hub, I2C variant (Galaxy S4)
+
+maintainers:
+  - TODO Maintainer <todo@example.com>
+
+description: |
+  Microcontroller (Atmel ATUC128L5HAR) running Samsung firmware that owns
+  the motion, magnetic, pressure, light, proximity and humidity sensors of
+  the Galaxy S4 and reports their samples over I2C. Its handshake uses two
+  lines from the MCU and one line to it, besides the I2C bus.
+
+properties:
+  compatible:
+    const: samsung,jflte-sensorhub
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: Falling edge on the mcu-int1 line, when the MCU has data.
+
+  mcu-int1-gpios:
+    maxItems: 1
+    description: MCU to AP line, high while the MCU is idle.
+
+  mcu-int2-gpios:
+    maxItems: 1
+    description: MCU to AP line, high when the MCU can take a command.
+
+  ap-int-gpios:
+    maxItems: 1
+    description: AP to MCU line, pulsed low to wake the MCU.
+
+  reset-gpios:
+    maxItems: 1
+
+  vdd-supply: true
+
+  vio-supply: true
+
+  samsung,accel-position:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 7
+    description: Firmware code for the mounting of the accelerometer.
+
+  samsung,mag-position:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 7
+    description: Firmware code for the mounting of the magnetometer.
+
+required:
+  - compatible
+  - reg
+  - mcu-int1-gpios
+  - mcu-int2-gpios
+  - ap-int-gpios
+  - reset-gpios
+  - vdd-supply
+  - vio-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        sensorhub@18 {
+            compatible = "samsung,jflte-sensorhub";
+            reg = <0x18>;
+            interrupts-extended = <&pm8921_gpio 20 IRQ_TYPE_EDGE_FALLING>;
+            mcu-int1-gpios = <&pm8921_gpio 20 GPIO_ACTIVE_HIGH>;
+            mcu-int2-gpios = <&pm8921_gpio 21 GPIO_ACTIVE_HIGH>;
+            ap-int-gpios = <&pm8921_gpio 22 GPIO_ACTIVE_HIGH>;
+            reset-gpios = <&pm8921_gpio 27 GPIO_ACTIVE_LOW>;
+            vdd-supply = <&pm8921_l9>;
+            vio-supply = <&pm8921_lvs4>;
+            samsung,accel-position = <3>;
+            samsung,mag-position = <5>;
+        };
+    };
