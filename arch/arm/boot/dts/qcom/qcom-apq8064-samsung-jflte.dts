@@ -80,7 +80,7 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
-		pinctrl-0 = <&gpio_keys_default>;
+		pinctrl-0 = <&gpio_keys_default>, <&hall_sensor_default>;
 
 		key-home {
 			label = "Home";
@@ -103,6 +103,16 @@
 			gpios = <&pm8921_gpio 37 GPIO_ACTIVE_LOW>;
 			debounce-interval = <5>;
 			linux,code = <KEY_VOLUMEDOWN>;
+			wakeup-source;
+		};
+
+		/* Hall sensor for the flip cover: low while the cover is closed. */
+		switch-lid {
+			label = "Flip cover";
+			gpios = <&pm8921_gpio 7 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <15>;
 			wakeup-source;
 		};
 	};
@@ -194,6 +204,36 @@
 					regulator-name = "ESAFEOUT2";
 				};
 			};
+		};
+	};
+
+	/*
+	 * Capacitive menu/back keys. Board revisions before 9 had SCL on
+	 * GPIO 34, which retail boards use for the IR FPGA clock instead.
+	 */
+	i2c-touchkey {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm_pinmux 33 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm_pinmux 26 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		touchkey@20 {
+			/* Same register layout as the Midas (Galaxy S3) keys. */
+			compatible = "cypress,midas-touchkey";
+			reg = <0x20>;
+			interrupts-extended = <&pm8921_gpio 31 IRQ_TYPE_EDGE_FALLING>;
+			pinctrl-0 = <&touchkey_irq_default>;
+			pinctrl-names = "default";
+			/*
+			 * Downstream asked 3.3 V of L11 for the key LEDs; L11
+			 * also feeds the DSI and stays at 2.85 V here.
+			 */
+			vdd-supply = <&pm8921_l11>;
+			vcc-supply = <&pm8921_l23>;
+			linux,keycodes = <KEY_MENU KEY_BACK>;
 		};
 	};
 
@@ -878,6 +918,42 @@
 	};
 };
 
+&gsbi2 {
+	qcom,mode = <GSBI_PROT_I2C>;
+	status = "okay";
+};
+
+&gsbi2_i2c {
+	/* Downstream ran this bus at 375 kHz. */
+	clock-frequency = <375000>;
+	status = "okay";
+
+	sensorhub@18 {
+		compatible = "samsung,jflte-sensorhub";
+		reg = <0x18>;
+		interrupts-extended = <&pm8921_gpio 20 IRQ_TYPE_EDGE_FALLING>;
+		mcu-int1-gpios = <&pm8921_gpio 20 GPIO_ACTIVE_HIGH>;
+		mcu-int2-gpios = <&pm8921_gpio 21 GPIO_ACTIVE_HIGH>;
+		ap-int-gpios = <&pm8921_gpio 22 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pm8921_gpio 27 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&pm8921_l9>;
+		vio-supply = <&pm8921_lvs4>;
+
+		/*
+		 * Mounting codes from ssp_get_positions() downstream, which
+		 * picks them by board revision: K330 top-left-upper (3) for
+		 * rev > 9, MPU6500 top-right-upper (1) for rev 5..9;
+		 * YAS532 bottom-right-lower (5) for rev > 6 on GT-I9505.
+		 * Retail GT-I9505 boards report revision 0x0b (11).
+		 */
+		samsung,accel-position = <3>;
+		samsung,mag-position = <5>;
+
+		pinctrl-0 = <&ssp_default_state>;
+		pinctrl-names = "default";
+	};
+};
+
 &gsbi3 {
 	qcom,mode = <GSBI_PROT_I2C>;
 	status = "okay";
@@ -1022,6 +1098,35 @@
 };
 
 &pm8921_gpio {
+	ssp_default_state: ssp-default-state {
+		mcu-int-pins {
+			pins = "gpio20", "gpio21";
+			function = PMIC_GPIO_FUNC_NORMAL;
+			power-source = <PM8921_GPIO_S4>;
+			input-enable;
+			bias-disable;
+		};
+
+		ap-int-pins {
+			pins = "gpio22";
+			function = PMIC_GPIO_FUNC_NORMAL;
+			power-source = <PM8921_GPIO_S4>;
+			drive-push-pull;
+			bias-disable;
+			output-high;
+		};
+
+		reset-pins {
+			pins = "gpio27";
+			function = PMIC_GPIO_FUNC_NORMAL;
+			power-source = <PM8921_GPIO_S4>;
+			qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
+			drive-push-pull;
+			bias-disable;
+			output-high;
+		};
+	};
+
 	/*
 	 * The panel's LDI select pin. A Magna panel pulls it low, so it
 	 * needs the pull-up; the settings are those of the downstream kernel.
@@ -1070,6 +1175,22 @@
 		drive-push-pull;
 		bias-disable;
 		output-low;
+	};
+
+	touchkey_irq_default: touchkey-irq-default-state {
+		pins = "gpio31";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		input-enable;
+		bias-disable;
+		power-source = <PM8921_GPIO_S4>;
+	};
+
+	hall_sensor_default: hall-sensor-default-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		input-enable;
+		bias-disable;
+		power-source = <PM8921_GPIO_S4>;
 	};
 
 	gpio_keys_default: gpio-keys-default-state {
