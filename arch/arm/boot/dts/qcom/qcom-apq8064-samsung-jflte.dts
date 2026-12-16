@@ -271,22 +271,30 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			/*
+			 * Boot diagnostics without display or USB: green blinks
+			 * once the kernel runs, red blinks on panic, blue shows
+			 * eMMC activity. Userspace can take the LEDs over.
+			 */
 			led@1 {
 				reg = <1>;
 				function = LED_FUNCTION_STATUS;
 				color = <LED_COLOR_ID_RED>;
+				linux,default-trigger = "panic";
 			};
 
 			led@2 {
 				reg = <2>;
 				function = LED_FUNCTION_STATUS;
 				color = <LED_COLOR_ID_GREEN>;
+				linux,default-trigger = "heartbeat";
 			};
 
 			led@3 {
 				reg = <3>;
 				function = LED_FUNCTION_STATUS;
 				color = <LED_COLOR_ID_BLUE>;
+				linux,default-trigger = "mmc0";
 			};
 		};
 	};
