@@ -1301,6 +1301,52 @@
 			};
 		};
 
+		usb2: usb@12510000 {
+			compatible = "qcom,ci-hdrc";
+			reg = <0x12510000 0x200>,
+			      <0x12510200 0x200>;
+			interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&gcc USB_HSIC_H_CLK>,
+				 <&gcc USB_HSIC_SYSTEM_CLK>,
+				 <&gcc USB_HSIC_XCVR_FS_CLK>;
+			clock-names = "iface", "core", "fs";
+			assigned-clocks = <&gcc USB_HSIC_XCVR_FS_CLK>;
+			assigned-clock-rates = <60000000>;
+			resets = <&gcc USB_HSIC_RESET>;
+			reset-names = "core";
+			/* The HSIC PHY is reached through the ULPI viewport. */
+			phy_type = "ulpi";
+			dr_mode = "host";
+			ahb-burst-config = <0>;
+			phys = <&usb_hsic_phy>;
+			phy-names = "usb-phy";
+			status = "disabled";
+
+			ulpi {
+				usb_hsic_phy: phy {
+					compatible = "qcom,usb-hsic-phy-apq8064",
+						     "qcom,usb-hsic-phy";
+					clocks = <&gcc USB_HSIC_HSIC_CLK>,
+						 <&gcc USB_HSIC_HSIO_CAL_CLK>,
+						 <&sleep_clk>;
+					clock-names = "phy", "cal", "cal_sleep";
+					assigned-clocks = <&gcc USB_HSIC_HSIO_CAL_CLK>;
+					assigned-clock-rates = <10000000>;
+					pinctrl-names = "init", "default";
+					pinctrl-0 = <&hsic_sleep_state>;
+					pinctrl-1 = <&hsic_default_state>;
+					qcom,pad-ctl = <&tlmm_hsic_pads>;
+					#phy-cells = <0>;
+				};
+			};
+		};
+
+		/* HSIC pad controls, inside the TLMM register space. */
+		tlmm_hsic_pads: syscon@8020c0 {
+			compatible = "qcom,apq8064-tlmm-hsic-pads", "syscon";
+			reg = <0x008020c0 0xc>;
+		};
+
 		usb3: usb@12520000 {
 			compatible = "qcom,ci-hdrc";
 			reg = <0x12520000 0x200>,

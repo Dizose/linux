@@ -106,6 +106,21 @@
 		bias-disable;
 	};
 
+	hsic_default_state: hsic-default-state {
+		pins = "gpio88", "gpio89";
+		function = "usb2_hsic";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	hsic_sleep_state: hsic-sleep-state {
+		pins = "gpio88", "gpio89";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+
 	i2c2_default_state: i2c2-default-state {
 		pins = "gpio24", "gpio25";
 		function = "gsbi2";
