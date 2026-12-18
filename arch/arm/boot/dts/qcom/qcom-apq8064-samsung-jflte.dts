@@ -1048,6 +1048,13 @@
 		mode-bootloader = <0x77665500>;
 		mode-recovery = <0x77665502>;
 		mode-download = <0x12345671>;
+
+		/*
+		 * A hang ends in a panic or a watchdog bite, neither of which
+		 * runs the reboot notifier: come back up in TWRP, where adb
+		 * works, instead of in the system that just hung.
+		 */
+		unclean-reset-mode = "recovery";
 	};
 };
 

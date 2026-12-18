@@ -60,10 +60,33 @@ static int syscon_reboot_mode_probe(struct platform_device *pdev)
 	of_property_read_u32(pdev->dev.of_node, "mask", &syscon_rbm->mask);
 
 	ret = devm_reboot_mode_register(&pdev->dev, &syscon_rbm->reboot);
-	if (ret)
+	if (ret) {
 		dev_err(&pdev->dev, "can't register reboot mode\n");
+		return ret;
+	}
 
-	return ret;
+	/*
+	 * Downstream (jflte): arm a mode for resets the kernel does not see
+	 * coming (panic, watchdog bite, the PMIC reset of a long key press).
+	 * An orderly reboot overwrites it through the reboot notifier.
+	 */
+	{
+		const char *mode;
+		char prop[64];
+		u32 magic;
+
+		if (!of_property_read_string(pdev->dev.of_node,
+					     "unclean-reset-mode", &mode)) {
+			snprintf(prop, sizeof(prop), "mode-%s", mode);
+			if (!of_property_read_u32(pdev->dev.of_node, prop, &magic)) {
+				syscon_reboot_mode_write(&syscon_rbm->reboot, magic);
+				dev_info(&pdev->dev,
+					 "unclean resets boot into %s\n", mode);
+			}
+		}
+	}
+
+	return 0;
 }
 
 static const struct of_device_id syscon_reboot_mode_of_match[] = {
