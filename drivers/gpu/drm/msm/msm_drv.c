@@ -73,6 +73,16 @@ bool msm_gpu_no_components(void)
  */
 #define A320_SCREEN_OFF_IDLE_MS 10000
 
+/*
+ * Android on jflte froze (black screen, steady LED, no USB) after the display
+ * had been off for a while. Keep the A320 powered until its collapse is proven
+ * safe; msm.a320_screen_off_collapse=1 turns it back on for testing.
+ */
+static bool a320_screen_off_collapse;
+module_param(a320_screen_off_collapse, bool, 0600);
+MODULE_PARM_DESC(a320_screen_off_collapse,
+		 "Power-collapse the A320 when all displays are off (default: off)");
+
 static void msm_gpu_display_worker(struct work_struct *work)
 {
 	struct msm_drm_private *priv = container_of(work, struct msm_drm_private,
@@ -84,7 +94,7 @@ static void msm_gpu_display_worker(struct work_struct *work)
 		return;
 	dev = &gpu->pdev->dev;
 	pm_runtime_set_autosuspend_delay(dev, A320_SCREEN_OFF_IDLE_MS);
-	if (READ_ONCE(priv->gpu_active_crtcs)) {
+	if (!a320_screen_off_collapse || READ_ONCE(priv->gpu_active_crtcs)) {
 		pm_runtime_forbid(dev);
 	} else {
 		/* Require a full idle interval after the last display turns off. */
