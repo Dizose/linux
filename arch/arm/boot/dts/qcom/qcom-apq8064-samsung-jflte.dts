@@ -409,6 +409,17 @@
 		      <0x04800000 0x1400>;
 		interrupts = <GIC_SPI 48 IRQ_TYPE_EDGE_RISING>;
 
+		/* All VFE bus masters (downstream vfe_misc: 0, 1, 9; vfe_imgwr:
+		 * 2-8) in one translated domain. The driver only hands DMA API
+		 * addresses (vb2-dma-contig, dma_alloc_coherent) to the VFE, so
+		 * capture buffers no longer need to be physically contiguous
+		 * and gralloc/dma-buf buffers can be imported.
+		 */
+		iommus = <&vfe_iommu 0>, <&vfe_iommu 1>, <&vfe_iommu 2>,
+			 <&vfe_iommu 3>, <&vfe_iommu 4>, <&vfe_iommu 5>,
+			 <&vfe_iommu 6>, <&vfe_iommu 7>, <&vfe_iommu 8>,
+			 <&vfe_iommu 9>;
+
 		/* MIPI receiver analog rail, shared with the DSI circuitry. */
 		vdda-supply = <&pm8921_l2>;
 
