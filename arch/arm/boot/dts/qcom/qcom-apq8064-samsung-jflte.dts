@@ -666,6 +666,11 @@
 	status = "okay";
 };
 
+/* the L2 cache at its full rate, as 3.4 with the CPUs above 1 GHz */
+&kraitcc {
+	samsung,l2-khz = <1134000>;
+};
+
 &rpm {
 	regulators {
 		compatible = "qcom,rpm-pm8921-regulators";

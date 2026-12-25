@@ -343,6 +343,47 @@ static const struct of_device_id krait_cc_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, krait_cc_match_table);
 
+/*
+ * Nothing scales the L2 cache in mainline: it would stay at 384 MHz from PLL8
+ * whatever the CPUs do. The downstream kernel runs it from its own HFPLL: at
+ * 648 MHz with the CPUs at up to 1026 MHz and at 1134 MHz above. Keep one rate;
+ * that needs 1.15 V on the digital and the memory supply (APQ8064).
+ */
+static struct clk *l2_clk;
+static unsigned int l2_khz;
+
+static int l2_khz_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (ret || !l2_clk || !l2_khz)
+		return ret;
+
+	ret = clk_set_rate(l2_clk, l2_khz * 1000UL);
+	pr_info("L2 @ %lu KHz (%d)\n", clk_get_rate(l2_clk) / 1000, ret);
+
+	return ret;
+}
+
+static const struct kernel_param_ops l2_khz_ops = {
+	.set = l2_khz_set,
+	.get = param_get_uint,
+};
+module_param_cb(l2_khz, &l2_khz_ops, &l2_khz, 0644);
+MODULE_PARM_DESC(l2_khz, "Rate of the L2 cache in kHz, 0: leave it at 384000");
+
+/* When the supplies are up */
+static int __init krait_l2_init(void)
+{
+	if (l2_clk && l2_khz) {
+		clk_set_rate(l2_clk, l2_khz * 1000UL);
+		pr_info("L2 @ %lu KHz\n", clk_get_rate(l2_clk) / 1000);
+	}
+
+	return 0;
+}
+late_initcall_sync(krait_l2_init);
+
 static int krait_cc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -430,6 +471,10 @@ static int krait_cc_probe(struct platform_device *pdev)
 	}
 
 	of_clk_add_provider(dev->of_node, krait_of_get, clks);
+
+	l2_clk = clks[l2_mux];
+	if (!l2_khz)
+		of_property_read_u32(dev->of_node, "samsung,l2-khz", &l2_khz);
 
 	return 0;
 }
