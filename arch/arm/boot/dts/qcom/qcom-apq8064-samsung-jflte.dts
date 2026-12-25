@@ -939,6 +939,23 @@
 	};
 };
 
+/* These phones have the 1.9 GHz APQ8064AB */
+&saw0 {
+	compatible = "qcom,apq8064ab-saw2-v1.1-cpu", "qcom,saw2";
+};
+
+&saw1 {
+	compatible = "qcom,apq8064ab-saw2-v1.1-cpu", "qcom,saw2";
+};
+
+&saw2 {
+	compatible = "qcom,apq8064ab-saw2-v1.1-cpu", "qcom,saw2";
+};
+
+&saw3 {
+	compatible = "qcom,apq8064ab-saw2-v1.1-cpu", "qcom,saw2";
+};
+
 /* eMMC */
 &sdcc1 {
 	vmmc-supply = <&pm8921_l5>;

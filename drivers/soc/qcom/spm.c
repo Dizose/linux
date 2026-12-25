@@ -253,6 +253,27 @@ static const struct spm_reg_data spm_reg_8064_cpu = {
 	.ramp_delay = 1250,
 };
 
+/*
+ * APQ8064AB, the 1.9 GHz bin with Krait r1p0 cores.  The power collapse
+ * sequence drives another control output of the SAW around the collapse
+ * (0x84 instead of 0x54), as the downstream apq8064ab_update_krait_spm() does.
+ */
+static const struct spm_reg_data spm_reg_8064ab_cpu = {
+	.reg_offset = spm_reg_offset_v1_1,
+	.spm_cfg = 0x1F,
+	.pmic_dly = 0x03020004,
+	.pmic_data[0] = 0x0084009C,
+	.pmic_data[1] = 0x00A4001C,
+	.seq = { 0x03, 0x0F, 0x00, 0x24, 0x84, 0x10, 0x09, 0x03, 0x01,
+		0x10, 0x84, 0x30, 0x0C, 0x24, 0x30, 0x0F },
+	.start_index[PM_SLEEP_MODE_STBY] = 0,
+	.start_index[PM_SLEEP_MODE_SPC] = 2,
+	.set_vdd = smp_set_vdd_v1_1,
+	.range = &spm_v1_1_regulator_range,
+	.init_uV = 1300000,
+	.ramp_delay = 1250,
+};
+
 static const struct spm_reg_data spm_reg_8960_cpu = {
 	.reg_offset = spm_reg_offset_v1_1,
 	.spm_cfg = 0x1f,
@@ -515,6 +536,8 @@ static const struct of_device_id spm_match_table[] = {
 	  .data = &spm_reg_8998_silver_l2 },
 	{ .compatible = "qcom,apq8084-saw2-v2.1-cpu",
 	  .data = &spm_reg_8974_8084_cpu },
+	{ .compatible = "qcom,apq8064ab-saw2-v1.1-cpu",
+	  .data = &spm_reg_8064ab_cpu },
 	{ .compatible = "qcom,apq8064-saw2-v1.1-cpu",
 	  .data = &spm_reg_8064_cpu },
 	{ .compatible = "qcom,msm8960-saw2-cpu",
