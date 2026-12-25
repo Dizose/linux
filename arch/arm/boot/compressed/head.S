@@ -479,6 +479,16 @@ dtb_check_done:
 		add	r10, r10, #((reloc_code_end - restart + 256) & ~255)
 		bic	r10, r10, #255
 
+#ifdef CONFIG_ARCH_QCOM_JFLTE_BOOT
+		/*
+		 * The boot loader puts the ramdisk at 0x82200000, which is
+		 * where the copy would end: go past the ramdisk.
+		 */
+		mov	r5, #0x83000000
+		cmp	r10, r5
+		movlo	r10, r5
+#endif
+
 		/* Get start of code we want to copy and align it down. */
 		adr	r5, restart
 		bic	r5, r5, #31

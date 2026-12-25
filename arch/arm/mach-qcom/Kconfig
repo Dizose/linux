@@ -21,4 +21,18 @@ config ARCH_QCOM_RESERVE_SMEM
 	  Reserve 2MB at the beginning of the System RAM for shared mem.
 	  This is required on IPQ40xx, MSM8x60 and MSM8960 platforms.
 
+config ARCH_QCOM_JFLTE_BOOT
+	bool "Samsung Galaxy S4 (APQ8064) boot loader support in the zImage"
+	depends on ARCH_QCOM_RESERVE_SMEM && ARM_APPENDED_DTB
+	help
+	  Start the APQ8064 watchdog and ask the boot loader for recovery as
+	  the first thing the zImage does.  The qcom-wdt driver takes the
+	  watchdog over later; a hang before that would otherwise leave the
+	  phone dead until its buttons are pressed.
+
+	  Also keep the zImage, when it moves itself out of the way of the
+	  decompressed kernel, clear of the ramdisk at 0x82200000.
+
+	  The addresses are fixed: do not enable this for other boards.
+
 endif
