@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -1862,11 +1863,33 @@ static int ci_udc_get_frame(struct usb_gadget *_gadget)
 }
 
 /*
+ * Keep the system awake while VBUS is present, like the downstream msm_otg
+ * driver did: Android suspends as soon as the screen is off, and a
+ * suspended peripheral controller drops the gadget (adb, MTP) until the
+ * next wakeup. Without a cable the system suspends as before.
+ */
+static struct wakeup_source *ci_vbus_ws;
+
+static void ci_hdrc_vbus_wakeup(struct ci_hdrc *ci, bool on)
+{
+	if (!ci_vbus_ws)
+		ci_vbus_ws = wakeup_source_register(ci->dev, "ci_hdrc_vbus");
+	if (!ci_vbus_ws)
+		return;
+	if (on)
+		__pm_stay_awake(ci_vbus_ws);
+	else
+		__pm_relax(ci_vbus_ws);
+}
+
+/*
  * ci_hdrc_gadget_connect: caller makes sure gadget driver is binded
  */
 static void ci_hdrc_gadget_connect(struct usb_gadget *_gadget, int is_active)
 {
 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
+
+	ci_hdrc_vbus_wakeup(ci, is_active);
 
 	if (is_active) {
 		pm_runtime_get_sync(ci->dev);
