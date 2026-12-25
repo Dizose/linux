@@ -26,6 +26,7 @@
 
 #include <asm/cacheflush.h>
 #include <linux/sizes.h>
+#include <linux/moduleparam.h>
 
 #include "msm_iommu_hw-8xxx.h"
 #include "msm_iommu.h"
@@ -149,12 +150,26 @@ fail:
 	spin_unlock_irqrestore(&msm_iommu_lock, flags);
 }
 
+/*
+ * jflte: ranges larger than tlbiva_max pages are invalidated with one TLBIALL
+ * per context instead of a TLBIVA per page, and unmap invalidates the range
+ * it gathered once (msm_iommu_iotlb_sync) instead of page by page.  Mapping
+ * or freeing one 1080x1920 buffer is ~2000 pages: thousands of register
+ * writes on every context with IRQs off, now one per context.  On the
+ * GT-I9515 the MDP underruns when layers appear or go away were the same
+ * with 16 and with 1000000 (a large value restores per-page TLBIVAs).
+ */
+static unsigned int tlbiva_max = 16;
+module_param(tlbiva_max, uint, 0644);
+MODULE_PARM_DESC(tlbiva_max, "Largest range (pages) invalidated page by page; larger ranges use TLBIALL");
+
 static void __flush_iotlb_range(unsigned long iova, size_t size,
 				size_t granule, bool leaf, void *cookie)
 {
 	struct msm_priv *priv = cookie;
 	struct msm_iommu_dev *iommu = NULL;
 	struct msm_iommu_ctx_dev *master;
+	bool all = size / granule > READ_ONCE(tlbiva_max);
 	int ret = 0;
 	unsigned long flags;
 	int temp_size;
@@ -169,6 +184,11 @@ static void __flush_iotlb_range(unsigned long iova, size_t size,
 
 		list_for_each_entry(master, &iommu->ctx_list, list) {
 			unsigned long va = iova;
+
+			if (all) {
+				SET_CTX_TLBIALL(iommu->base, master->num, 0);
+				continue;
+			}
 
 			temp_size = size;
 			do {
@@ -198,7 +218,14 @@ static void __flush_iotlb_walk(unsigned long iova, size_t size,
 static void __flush_iotlb_page(struct iommu_iotlb_gather *gather,
 			       unsigned long iova, size_t granule, void *cookie)
 {
-	__flush_iotlb_range(iova, granule, granule, true, cookie);
+	struct msm_priv *priv = cookie;
+
+	if (!gather) {
+		__flush_iotlb_range(iova, granule, granule, true, cookie);
+		return;
+	}
+	/* batched: msm_iommu_iotlb_sync() invalidates the whole range at once */
+	iommu_iotlb_gather_add_page(&priv->domain, gather, iova, granule);
 }
 
 static const struct iommu_flush_ops msm_iommu_flush_ops = {
@@ -646,6 +673,16 @@ static size_t msm_iommu_unmap(struct iommu_domain *domain, unsigned long iova,
 	return ret;
 }
 
+static void msm_iommu_iotlb_sync(struct iommu_domain *domain,
+				 struct iommu_iotlb_gather *gather)
+{
+	if (!gather->pgsize)
+		return;
+
+	__flush_iotlb_range(gather->start, gather->end - gather->start + 1,
+			    gather->pgsize, true, to_msm_priv(domain));
+}
+
 static phys_addr_t msm_iommu_iova_to_phys(struct iommu_domain *domain,
 					  dma_addr_t va)
 {
@@ -829,12 +866,10 @@ static struct iommu_ops msm_iommu_ops = {
 		.map_pages	= msm_iommu_map,
 		.unmap_pages	= msm_iommu_unmap,
 		/*
-		 * Nothing is needed here, the barrier to guarantee
-		 * completion of the tlb sync operation is implicitly
-		 * taken care when the iommu client does a writel before
-		 * kick starting the other master.
+		 * Invalidates what unmap gathered.  No TLB sync wait: as
+		 * before, the client's writel that kicks the master orders it.
 		 */
-		.iotlb_sync	= NULL,
+		.iotlb_sync	= msm_iommu_iotlb_sync,
 		.iotlb_sync_map	= msm_iommu_sync_map,
 		.iova_to_phys	= msm_iommu_iova_to_phys,
 		.free		= msm_iommu_domain_free,
