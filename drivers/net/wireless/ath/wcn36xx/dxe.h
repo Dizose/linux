@@ -274,6 +274,12 @@ H2H_TEST_RX_TX = DMA2
 
 #define WCN36XX_DXE_REG_RESET			0x5c89
 
+/* Bits of the same register in Riva, where Pronto has others */
+#define WCN36XX_DXE_CSR_RIVA_EN			BIT(0)
+#define WCN36XX_DXE_CSR_RIVA_RESET		BIT(2)
+#define WCN36XX_DXE_CSR_RIVA_ECTR_EN		BIT(14)
+#define WCN36XX_DXE_CSR_RIVA_H2H_SYNC_EN	BIT(16)
+
 /* Temporary BMU Workqueue 4 */
 #define WCN36XX_DXE_BMU_WQ_RX_LOW		0xB
 #define WCN36XX_DXE_BMU_WQ_RX_HIGH		0x4

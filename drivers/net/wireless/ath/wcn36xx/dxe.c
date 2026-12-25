@@ -1047,6 +1047,50 @@ static void wcn36xx_dxe_tx_purge(struct wcn36xx *wcn)
 	wcn->queues_stopped = false;
 }
 
+/* Stop all channels at once, whatever they are doing. */
+static void wcn36xx_dxe_reset(struct wcn36xx *wcn)
+{
+	int csr;
+
+	if (wcn->is_pronto) {
+		wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET,
+					   WCN36XX_DXE_REG_RESET);
+		return;
+	}
+
+	/*
+	 * In Riva WCN36XX_DXE_REG_RESET does not reset anything: the channels
+	 * would go on with descriptors that do not exist any more.
+	 */
+	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET,
+				   WCN36XX_DXE_CSR_RIVA_RESET);
+	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET, 0);
+	/* Be sure that this has arrived, the memory may be freed next. */
+	wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_REG_CSR_RESET, &csr);
+}
+
+static int wcn36xx_dxe_enable(struct wcn36xx *wcn)
+{
+	int i, csr;
+
+	if (wcn->is_pronto)
+		return 0;
+
+	for (i = 0; i < 30; i++) {
+		wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET,
+					   WCN36XX_DXE_CSR_RIVA_H2H_SYNC_EN |
+					   WCN36XX_DXE_CSR_RIVA_ECTR_EN |
+					   WCN36XX_DXE_CSR_RIVA_EN);
+		wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_REG_CSR_RESET, &csr);
+		if (csr & WCN36XX_DXE_CSR_RIVA_EN)
+			return 0;
+		usleep_range(1000, 1100);
+	}
+
+	wcn36xx_err("DXE does not leave reset: %#x\n", csr);
+	return -ETIMEDOUT;
+}
+
 int wcn36xx_dxe_init(struct wcn36xx *wcn)
 {
 	int reg_data = 0, ret;
@@ -1055,8 +1099,10 @@ int wcn36xx_dxe_init(struct wcn36xx *wcn)
 	wcn->chip_bmps = false;
 	wcn->chip_imps = false;
 
-	reg_data = WCN36XX_DXE_REG_RESET;
-	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET, reg_data);
+	wcn36xx_dxe_reset(wcn);
+	ret = wcn36xx_dxe_enable(wcn);
+	if (ret)
+		return ret;
 
 	/* Select channels for rx avail and xfer done interrupts... */
 	reg_data = (WCN36XX_DXE_INT_CH3_MASK | WCN36XX_DXE_INT_CH1_MASK) << 16 |
@@ -1199,8 +1245,6 @@ out_err_txh_ch:
 
 void wcn36xx_dxe_deinit(struct wcn36xx *wcn)
 {
-	int reg_data = 0;
-
 	/* Disable channel interrupts */
 	wcn36xx_dxe_disable_ch_int(wcn, WCN36XX_INT_MASK_CHAN_RX_H);
 	wcn36xx_dxe_disable_ch_int(wcn, WCN36XX_INT_MASK_CHAN_RX_L);
@@ -1212,8 +1256,7 @@ void wcn36xx_dxe_deinit(struct wcn36xx *wcn)
 	timer_delete_sync(&wcn->tx_ack_timer);
 
 	/* Put the DXE block into reset before freeing memory */
-	reg_data = WCN36XX_DXE_REG_RESET;
-	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET, reg_data);
+	wcn36xx_dxe_reset(wcn);
 
 	wcn36xx_dxe_tx_purge(wcn);
 
