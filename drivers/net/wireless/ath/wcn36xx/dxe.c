@@ -480,7 +480,7 @@ static irqreturn_t wcn36xx_irq_tx_complete(int irq, void *dev)
 						   WCN36XX_INT_MASK_CHAN_TX_H);
 
 			wcn36xx_err("DXE IRQ reported error: 0x%x in high TX channel\n",
-					int_src);
+					int_reason);
 		}
 
 		if (int_reason & WCN36XX_CH_STAT_INT_DONE_MASK) {
@@ -519,7 +519,7 @@ static irqreturn_t wcn36xx_irq_tx_complete(int irq, void *dev)
 						   WCN36XX_INT_MASK_CHAN_TX_L);
 
 			wcn36xx_err("DXE IRQ reported error: 0x%x in low TX channel\n",
-					int_src);
+					int_reason);
 		}
 
 		if (int_reason & WCN36XX_CH_STAT_INT_DONE_MASK) {
