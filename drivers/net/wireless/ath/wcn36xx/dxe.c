@@ -439,7 +439,6 @@ static void reap_tx_dxes(struct wcn36xx *wcn, struct wcn36xx_dxe_ch *ch)
 
 			if (wcn->queues_stopped) {
 				wcn->queues_stopped = false;
-				wcn->queues_stopped_jiffies = 0;
 				ieee80211_wake_queues(wcn->hw);
 			}
 
@@ -777,7 +776,6 @@ int wcn36xx_dxe_tx_frame(struct wcn36xx *wcn,
 	if (NULL != ctl_skb->skb) {
 		ieee80211_stop_queues(wcn->hw);
 		wcn->queues_stopped = true;
-		wcn->queues_stopped_jiffies = jiffies;
 		spin_unlock_irqrestore(&ch->lock, flags);
 		return -EBUSY;
 	}
@@ -973,7 +971,6 @@ static void wcn36xx_dxe_tx_purge(struct wcn36xx *wcn)
 	}
 
 	wcn->queues_stopped = false;
-	wcn->queues_stopped_jiffies = 0;
 }
 
 int wcn36xx_dxe_init(struct wcn36xx *wcn)
