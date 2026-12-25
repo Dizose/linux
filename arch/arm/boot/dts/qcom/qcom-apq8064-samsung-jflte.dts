@@ -656,6 +656,14 @@
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
 	};
+
+	/* Gesture and proximity sensor behind the sensor hub. */
+	pm8917_l36: regulator-l36 {
+		compatible = "qcom,pm8917-l36";
+		regulator-name = "8917_l36";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
 };
 
 &riva {

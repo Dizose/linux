@@ -8,6 +8,8 @@
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 
+#define PM8917_L36_CTRL			0x0a9
+#define PM8917_L36_TEST			0x0aa
 #define PM8917_L33_CTRL			0x0c6
 #define PM8917_L33_TEST			0x0c7
 #define PM8917_L34_CTRL			0x0d2
@@ -86,7 +88,7 @@ static int pm8917_pldo_init(struct regmap *regmap, unsigned int test_reg,
 	/*
 	 * Force the CTRL write to latch the test-bank voltage settings.
 	 * L34: 1.5 V + (VPROG * 2) * 25 mV = 2.2 V for VPROG=14.
-	 * L35: 1.5 V + (VPROG * 2) * 25 mV = 1.8 V for VPROG=6.
+	 * L35, L36: 1.5 V + (VPROG * 2) * 25 mV = 1.8 V for VPROG=6.
 	 */
 	val &= ~(PM8917_LDO_LOW_POWER | PM8917_LDO_VPROG_MASK);
 	val |= PM8917_LDO_PULL_DOWN | vprog;
@@ -119,6 +121,19 @@ static const struct regulator_desc pm8917_l35_desc = {
 	.enable_time = 200,
 };
 
+static const struct regulator_desc pm8917_l36_desc = {
+	.name = "8917_l36",
+	.of_match = "regulator-l36",
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.ops = &pm8917_ldo_ops,
+	.fixed_uV = 1800000,
+	.n_voltages = 1,
+	.enable_reg = PM8917_L36_CTRL,
+	.enable_mask = PM8917_LDO_ENABLE,
+	.enable_time = 200,
+};
+
 static int pm8917_ldo_probe(struct platform_device *pdev)
 {
 	const struct regulator_desc *desc = device_get_match_data(&pdev->dev);
@@ -139,6 +154,9 @@ static int pm8917_ldo_probe(struct platform_device *pdev)
 	else if (desc == &pm8917_l35_desc)
 		ret = pm8917_pldo_init(config.regmap, PM8917_L35_TEST,
 				       PM8917_L35_CTRL, 6);
+	else if (desc == &pm8917_l36_desc)
+		ret = pm8917_pldo_init(config.regmap, PM8917_L36_TEST,
+				       PM8917_L36_CTRL, 6);
 	else if (desc == &pm8917_l33_desc)
 		ret = regmap_write(config.regmap, PM8917_L33_TEST,
 				   PM8917_L33_TEST_BANK2_1P2);
@@ -166,6 +184,7 @@ static const struct of_device_id pm8917_ldo_match[] = {
 	{ .compatible = "qcom,pm8917-l33", .data = &pm8917_l33_desc },
 	{ .compatible = "qcom,pm8917-l34", .data = &pm8917_l34_desc },
 	{ .compatible = "qcom,pm8917-l35", .data = &pm8917_l35_desc },
+	{ .compatible = "qcom,pm8917-l36", .data = &pm8917_l36_desc },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, pm8917_ldo_match);
@@ -179,5 +198,5 @@ static struct platform_driver pm8917_ldo_driver = {
 };
 module_platform_driver(pm8917_ldo_driver);
 
-MODULE_DESCRIPTION("Qualcomm PM8917 L33/L34/L35 regulators");
+MODULE_DESCRIPTION("Qualcomm PM8917 L33/L34/L35/L36 regulators");
 MODULE_LICENSE("GPL");
