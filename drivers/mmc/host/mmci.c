@@ -979,6 +979,17 @@ void mmci_dmae_error(struct mmci_host *host)
 
 	dev_err(mmc_dev(host->mmc), "error during DMA transfer!\n");
 	dmaengine_terminate_all(dmae->cur);
+	/*
+	 * terminate_all frees every descriptor of the channel, including one
+	 * already prepared for the next request (pre_req). Forget it, or the
+	 * next request submits a freed descriptor (jflte, qcom ADM: NULL
+	 * pointer write in vchan_tx_submit after "error during DMA transfer",
+	 * kernel panic 2026-12-19). The next request then prepares a new one.
+	 */
+	if (dmae->next_data.chan == dmae->cur) {
+		dmae->next_data.desc = NULL;
+		dmae->next_data.chan = NULL;
+	}
 	host->dma_in_progress = false;
 	dmae->cur = NULL;
 	dmae->desc_current = NULL;
