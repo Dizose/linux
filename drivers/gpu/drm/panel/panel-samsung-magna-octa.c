@@ -499,10 +499,16 @@ static const struct drm_display_mode magna_octa_mode = {
 	.hsync_start = 1080 + 145,
 	.hsync_end = 1080 + 145 + 10,
 	.htotal = 1080 + 145 + 10 + 50,
+	/*
+	 * Vertical porches of the 3.4 driver (10/2/4).  This was 14/2/0, which
+	 * left MDP4 two lines (17 us) instead of six to fill its pipes before
+	 * the first active line: with several planes and a busy GPU the scanout
+	 * underran at the top of the frame and the panel flashed blue.
+	 */
 	.vdisplay = 1920,
-	.vsync_start = 1920 + 14,
-	.vsync_end = 1920 + 14 + 2,
-	.vtotal = 1920 + 14 + 2,
+	.vsync_start = 1920 + 10,
+	.vsync_end = 1920 + 10 + 2,
+	.vtotal = 1920 + 10 + 2 + 4,
 	.width_mm = 62,
 	.height_mm = 111,
 };
