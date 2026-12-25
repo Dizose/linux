@@ -1164,8 +1164,13 @@ static int msm_set_baud_rate(struct uart_port *port, unsigned int baud,
 	watermark = (port->fifosize * 3) / 4;
 	msm_write(port, watermark, MSM_UART_RFWR);
 
-	/* set TX watermark */
-	msm_write(port, 10, MSM_UART_TFWR);
+	/*
+	 * set TX watermark.  UARTDM must end one transfer before the next one,
+	 * see msm_reset_dm_count(): interrupt when the FIFO is empty, or the
+	 * handler busy-waits for the 40 characters still in it (3.5 ms at
+	 * 115200 with interrupts off, for every 64 characters sent).
+	 */
+	msm_write(port, msm_port->is_uartdm ? 0 : 10, MSM_UART_TFWR);
 
 	msm_write(port, MSM_UART_CR_CMD_PROTECTION_EN, MSM_UART_CR);
 	msm_reset(port);
