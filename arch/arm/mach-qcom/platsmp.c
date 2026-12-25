@@ -387,8 +387,42 @@ CPU_METHOD_OF_DECLARE(qcom_smp_msm8226, "qcom,msm8226-smp", &qcom_smp_cortex_a7_
 CPU_METHOD_OF_DECLARE(qcom_smp_msm8909, "qcom,msm8909-smp", &qcom_smp_cortex_a7_ops);
 CPU_METHOD_OF_DECLARE(qcom_smp_msm8916, "qcom,msm8916-smp", &qcom_smp_cortex_a7_ops);
 
+/*
+ * kpssv1_release_secondary() leaves PLL_CLAMP set for the other CPUs, but the
+ * boot loader starts the boot CPU with the bit clear. The droop detector of
+ * that CPU then stays connected to its HFPLL and can upset the PLL, which
+ * stops the CPU and soon the whole system.
+ */
+static void __init kpssv1_clamp_boot_cpu_pll(void)
+{
+	struct device_node *cpu_node, *acc_node;
+	void __iomem *reg;
+	u32 val;
+
+	cpu_node = of_get_cpu_node(smp_processor_id(), NULL);
+	acc_node = of_parse_phandle(cpu_node, "qcom,acc", 0);
+	of_node_put(cpu_node);
+	reg = of_iomap(acc_node, 0);
+	of_node_put(acc_node);
+	if (!reg) {
+		pr_warn("No ACC of the boot CPU: its PLL stays unclamped\n");
+		return;
+	}
+
+	val = readl_relaxed(reg + APCS_CPU_PWR_CTL);
+	writel_relaxed(val | PLL_CLAMP, reg + APCS_CPU_PWR_CTL);
+	mb();
+	iounmap(reg);
+}
+
+static void __init kpssv1_smp_prepare_cpus(unsigned int max_cpus)
+{
+	kpssv1_clamp_boot_cpu_pll();
+	qcom_smp_prepare_cpus(max_cpus);
+}
+
 static const struct smp_operations qcom_smp_kpssv1_ops __initconst = {
-	.smp_prepare_cpus	= qcom_smp_prepare_cpus,
+	.smp_prepare_cpus	= kpssv1_smp_prepare_cpus,
 	.smp_boot_secondary	= kpssv1_boot_secondary,
 #ifdef CONFIG_HOTPLUG_CPU
 	.cpu_die		= qcom_cpu_die,
