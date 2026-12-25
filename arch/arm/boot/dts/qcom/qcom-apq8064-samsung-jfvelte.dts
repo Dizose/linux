@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung Galaxy S4 Value Edition (GT-I9515, jfvelte).
+ *
+ * The same board as the GT-I9505 (jflte) except, per the vendor jfve_eur
+ * board files:
+ *  - Wi-Fi/Bluetooth is the APQ8064's own WCNSS (Riva + WCN3680, 802.11ac)
+ *    instead of a Broadcom BCM4335 on SDCC3 and GSBI6; its 5-wire
+ *    interface uses GPIO 64-68.
+ *  - The touchscreen interrupt is GPIO 57 (GPIO 67 is a WCNSS pin here).
+ *  - The fuel gauge alert is GPIO 61.
+ *  - The ice4 FPGA is wired differently (CRESET_B on 36) and only drives
+ *    the IR LED here; it stays off until that is checked.
+ */
+
+#include "qcom-apq8064-samsung-jflte.dts"
+
+/ {
+	model = "Samsung Galaxy S4 Value Edition (jfvelte)";
+	compatible = "samsung,jfvelte", "qcom,apq8064";
+};
+
+/* Broadcom Wi-Fi and Bluetooth of the GT-I9505 are not fitted. */
+&wifi_pwrseq {
+	status = "disabled";
+};
+
+&sdcc3 {
+	status = "disabled";
+};
+
+&gsbi6 {
+	status = "disabled";
+};
+
+&gsbi6_serial {
+	status = "disabled";
+};
+
+&ice4_gpio {
+	status = "disabled";
+};
+
+&touch_irq_default_state {
+	pins = "gpio57";
+};
+
+&gsbi3_i2c {
+	touchscreen@20 {
+		interrupts = <57 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+
+&fuel_gauge {
+	interrupts = <61 IRQ_TYPE_EDGE_FALLING>;
+};
+
+/* Rails as in the vendor board-8064-regulator.c (wcnss_wlan.0 consumers). */
+&riva {
+	pinctrl-names = "default";
+	pinctrl-0 = <&riva_wlan_pin_a>;
+
+	vddcx-supply = <&pm8921_s3>;
+	vddmx-supply = <&pm8921_l24>;
+	vddpx-supply = <&pm8921_s4>;
+
+	status = "okay";
+
+	iris {
+		compatible = "samsung,jfvelte-wcn3680", "qcom,wcn3680";
+
+		vddxo-supply = <&pm8921_l4>;
+		vddrfa-supply = <&pm8921_s2>;
+		vddpa-supply = <&pm8921_l10>;
+		vdddig-supply = <&pm8921_s1>;
+	};
+};
