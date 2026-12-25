@@ -353,6 +353,13 @@ static pgprot_t msm_gem_pgprot(struct msm_gem_object *msm_obj, pgprot_t prot)
 	return prot;
 }
 
+/*
+ * Pages a fault maps from the one asked for on, like TTM does. The CPU mostly
+ * goes through whole pictures, and a fault costs several times as much as
+ * mapping a page.
+ */
+#define MSM_GEM_NUM_PREFAULT	16
+
 static vm_fault_t msm_gem_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -361,6 +368,7 @@ static vm_fault_t msm_gem_fault(struct vm_fault *vmf)
 	struct page **pages;
 	unsigned long pfn;
 	pgoff_t pgoff;
+	unsigned int i, count;
 	int err;
 	vm_fault_t ret;
 
@@ -395,6 +403,14 @@ static vm_fault_t msm_gem_fault(struct vm_fault *vmf)
 			pfn, pfn << PAGE_SHIFT);
 
 	ret = vmf_insert_pfn(vma, vmf->address, pfn);
+
+	/* Only the page asked for has to be there in the end. */
+	count = min(vma_pages(vma) - pgoff, MSM_GEM_NUM_PREFAULT);
+	for (i = 1; i < count && !(ret & VM_FAULT_ERROR); i++) {
+		if (vmf_insert_pfn(vma, vmf->address + i * PAGE_SIZE,
+				   page_to_pfn(pages[pgoff + i])) & VM_FAULT_ERROR)
+			break;
+	}
 
 out_unlock:
 	msm_gem_unlock(obj);
