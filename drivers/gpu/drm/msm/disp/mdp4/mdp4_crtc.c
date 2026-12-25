@@ -16,6 +16,21 @@
 #include <drm/drm_vblank.h>
 
 #include "mdp4_kms.h"
+/*
+ * Flush bits of pipes removed by a commit.  Only needed when the mixer is left
+ * with nothing at all (a mixer-only flush never completes then).  While other
+ * pipes or the border generator stay, a removed pipe's bit never clears on the
+ * GT-I9515: each removal cost a 50 ms "vblank time out".  1 = flush them always
+ * (the old behaviour of this port), for A/B tests.
+ */
+static bool mdp4_flush_removed;
+module_param(mdp4_flush_removed, bool, 0644);
+MODULE_PARM_DESC(mdp4_flush_removed, "Also flush pipes removed by a commit while other pipes stay");
+
+static bool mdp4_border = true;
+module_param(mdp4_border, bool, 0644);
+MODULE_PARM_DESC(mdp4_border, "Put the border generator below layers that do not cover the screen");
+
 #include "msm_gem.h"
 
 struct mdp4_crtc {
@@ -77,13 +92,19 @@ static void request_pending(struct drm_crtc *crtc, uint32_t pending)
 	mdp_irq_register(&get_kms(crtc)->base, &mdp4_crtc->vblank);
 }
 
+static unsigned int mdp4_crtc_border(struct drm_crtc *crtc);
+
 static void crtc_flush(struct drm_crtc *crtc, u32 old_plane_mask)
 {
 	struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
 	struct mdp4_kms *mdp4_kms = get_kms(crtc);
 	struct drm_plane *plane;
-	u32 plane_mask = crtc->state->plane_mask | old_plane_mask;
+	u32 plane_mask = crtc->state->plane_mask;
+	bool used = plane_mask || mdp4_crtc_border(crtc);
 	uint32_t flush = 0;
+
+	if (!used || mdp4_flush_removed)
+		plane_mask |= old_plane_mask;
 
 	drm_for_each_plane_mask(plane, crtc->dev, plane_mask) {
 		enum mdp4_pipe pipe_id = mdp4_plane_pipe(plane);
@@ -94,7 +115,7 @@ static void crtc_flush(struct drm_crtc *crtc, u32 old_plane_mask)
 	 * An unused mixer cannot complete a mixer-only flush. Include removed
 	 * pipes so unstaging the last pipe still latches the mixer configuration.
 	 */
-	if (!flush)
+	if (!flush && !used)
 		return;
 
 	flush |= ovlp2flush(mdp4_crtc->ovlp);
@@ -135,6 +156,44 @@ static void unref_cursor_worker(struct drm_flip_work *work, void *val)
 	drm_gem_object_put(val);
 }
 
+/*
+ * The base stage of the mixer has to supply every pixel of the screen.  When
+ * the lowest layer does not cover it (an app window sliding in at launch),
+ * the interface underran on every such frame and the panel flashed the blue
+ * underflow colour.  Like the 3.4 driver (OVERLAY_TYPE_BF) put the border
+ * generator, a pipe without memory fetch, at the base stage and move the
+ * layers up by one.  The same goes for a screen that is on without any layer,
+ * as between the end of the compositor and the reboot.  Returns 1 then, else 0.
+ */
+static unsigned int mdp4_crtc_border(struct drm_crtc *crtc)
+{
+	struct mdp4_kms *mdp4_kms = get_kms(crtc);
+	const struct drm_display_mode *mode;
+	struct drm_plane *plane;
+	unsigned int top = 0;
+	bool covered = false;
+
+	if (!mdp4_border || mdp4_kms->rev < 2)
+		return 0;
+
+	if (!crtc->state->plane_mask)
+		return crtc->state->active;
+
+	mode = &crtc->state->adjusted_mode;
+	drm_atomic_crtc_for_each_plane(plane, crtc) {
+		const struct drm_plane_state *state = plane->state;
+
+		top = max(top, state->zpos);
+		if (state->zpos == 0 && state->crtc_x <= 0 && state->crtc_y <= 0 &&
+		    state->crtc_x + (int)state->crtc_w >= mode->hdisplay &&
+		    state->crtc_y + (int)state->crtc_h >= mode->vdisplay)
+			covered = true;
+	}
+
+	/* no free stage above the highest layer: leave it as it was */
+	return !covered && top < 4;
+}
+
 /* setup mixer config, for which we need to consider all crtc's and
  * the planes attached to them
  *
@@ -152,10 +211,15 @@ static void setup_mixer(struct mdp4_kms *mdp4_kms)
 	list_for_each_entry(crtc, &config->crtc_list, head) {
 		struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
 		struct drm_plane *plane;
+		unsigned int border = mdp4_crtc_border(crtc);
+
+		if (border)
+			mixer_cfg = mixercfg(mixer_cfg, mdp4_crtc->mixer,
+					mdp4_crtc->mixer ? VG3 : RGB3, STAGE_BASE);
 
 		drm_atomic_crtc_for_each_plane(plane, crtc) {
 			enum mdp4_pipe pipe_id = mdp4_plane_pipe(plane);
-			unsigned int idx = plane->state->zpos;
+			unsigned int idx = plane->state->zpos + border;
 
 			mixer_cfg = mixercfg(mixer_cfg, mdp4_crtc->mixer,
 					pipe_id, stages[idx]);
@@ -171,6 +235,7 @@ static void blend_setup(struct drm_crtc *crtc)
 	struct mdp4_kms *mdp4_kms = get_kms(crtc);
 	struct drm_plane *plane;
 	int i, ovlp = mdp4_crtc->ovlp;
+	unsigned int border = mdp4_crtc_border(crtc);
 	bool alpha[4]= { false, false, false, false };
 
 	mdp4_write(mdp4_kms, REG_MDP4_OVLP_TRANSP_LOW0(ovlp), 0);
@@ -178,8 +243,14 @@ static void blend_setup(struct drm_crtc *crtc)
 	mdp4_write(mdp4_kms, REG_MDP4_OVLP_TRANSP_HIGH0(ovlp), 0);
 	mdp4_write(mdp4_kms, REG_MDP4_OVLP_TRANSP_HIGH1(ovlp), 0);
 
+	if (border) {
+		/* black; same offsets for both mixers' border generators */
+		mdp4_write(mdp4_kms, REG_MDP4_OVLP(ovlp) + 0x5004, 0);
+		mdp4_write(mdp4_kms, REG_MDP4_OVLP(ovlp) + 0x5008, 0);
+	}
+
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
-		unsigned int idx = plane->state->zpos;
+		unsigned int idx = plane->state->zpos + border;
 
 		if (idx > 0) {
 			const struct msm_format *format =
