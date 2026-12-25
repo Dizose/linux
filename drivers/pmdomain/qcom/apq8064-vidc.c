@@ -39,6 +39,7 @@ struct apq8064_vidc_pd {
 	unsigned int saved_gfs;
 	unsigned int saved_retain;
 	bool registered;
+	bool deferred;	/* on for genpd only */
 };
 
 static struct apq8064_vidc_pd *to_vidc_pd(struct generic_pm_domain *genpd)
@@ -188,6 +189,15 @@ static int vidc_pd_power_on(struct generic_pm_domain *genpd)
 	struct apq8064_vidc_pd *pd = to_vidc_pd(genpd);
 	int ret;
 
+	/*
+	 * After a system sleep genpd switches its domains on with interrupts
+	 * off, but the RPM answers by interrupt. vidc_pd_start() does it when
+	 * the codec is used again.
+	 */
+	if (genpd->suspended_count) {
+		pd->deferred = true;
+		return 0;
+	}
 	ret = vidc_pd_enable(pd);
 	if (ret)
 		dev_err(pd->dev, "Power on failed: %d\n", ret);
@@ -202,6 +212,10 @@ static int vidc_pd_power_off(struct generic_pm_domain *genpd)
 	/* Keep power on through noirq; RPM acknowledgments need interrupts. */
 	if (genpd->prepared_count)
 		return -EBUSY;
+	if (pd->deferred) {
+		pd->deferred = false;
+		return 0;
+	}
 	ret = vidc_pd_release(pd);
 	if (ret)
 		dev_err(pd->dev, "Power cleanup failed: %d\n", ret);
@@ -214,6 +228,14 @@ static int vidc_pd_start(struct device *dev)
 	struct apq8064_vidc_pd *pd = to_vidc_pd(pd_to_genpd(dev->pm_domain));
 	int ret;
 
+	if (pd->deferred) {
+		ret = vidc_pd_enable(pd);
+		if (ret) {
+			dev_err(pd->dev, "Power on failed: %d\n", ret);
+			return ret;
+		}
+		pd->deferred = false;
+	}
 	ret = reset_control_bulk_deassert(ARRAY_SIZE(pd->resets), pd->resets);
 	if (!ret)
 		ret = regmap_set_bits(pd->mmcc, MMCC_VCODEC_CC, MMCC_VCODEC_RETAIN);
