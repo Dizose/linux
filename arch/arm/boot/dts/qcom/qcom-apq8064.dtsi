@@ -1818,6 +1818,7 @@
 			    <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH>,
 			    <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
+			qcom,boot-active;
 		};
 
 		mdp_port1: iommu@7600000 {
@@ -1834,6 +1835,7 @@
 			    <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
 			    <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
+			qcom,boot-active;
 		};
 
 		vfe_iommu: iommu@7900000 {

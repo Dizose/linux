@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/iommu.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/err.h>
 
 #include <asm/cacheflush.h>
@@ -450,6 +451,13 @@ static int msm_iommu_attach_dev(struct iommu_domain *domain, struct device *dev,
 			ret = __enable_clocks(iommu);
 			if (ret)
 				goto fail;
+
+			if (iommu->boot_active) {
+				/* The client has stopped: do what probe left out */
+				msm_iommu_reset(iommu->base, iommu->ncb);
+				iommu->boot_active = false;
+				__disable_clocks(iommu);
+			}
 
 			list_for_each_entry(master, &iommu->ctx_list, list) {
 				if (master->num) {
@@ -889,22 +897,37 @@ static int msm_iommu_probe(struct platform_device *pdev)
 		set_bit(1, iommu->context_map);
 	}
 
+	/*
+	 * The boot loader hands the display over while the MDP is still reading
+	 * its logo from memory. Stopping the bus clock of a running bus master,
+	 * or giving it an empty page table for the test below, can block the
+	 * bus and with it the whole SoC. So keep the clocks on and touch nothing
+	 * until the client has stopped the hardware and attaches a domain.
+	 */
+	iommu->boot_active = of_property_read_bool(iommu->dev->of_node,
+						   "qcom,boot-active") &&
+			     __clk_is_enabled(iommu->clk);
+
 	ret = __enable_clocks(iommu);
 	if (ret)
 		return dev_err_probe(iommu->dev, ret, "Cannot enable probe clocks\n");
-	msm_iommu_reset(iommu->base, iommu->ncb);
-	SET_M(iommu->base, 0, 1);
-	SET_PAR(iommu->base, 0, 0);
-	SET_V2PCFG(iommu->base, 0, 1);
-	SET_V2PPR(iommu->base, 0, 0);
-	par = GET_PAR(iommu->base, 0);
-	SET_V2PCFG(iommu->base, 0, 0);
-	SET_M(iommu->base, 0, 0);
-	__disable_clocks(iommu);
+	if (iommu->boot_active) {
+		dev_info(iommu->dev, "client is running, clocks stay on\n");
+	} else {
+		msm_iommu_reset(iommu->base, iommu->ncb);
+		SET_M(iommu->base, 0, 1);
+		SET_PAR(iommu->base, 0, 0);
+		SET_V2PCFG(iommu->base, 0, 1);
+		SET_V2PPR(iommu->base, 0, 0);
+		par = GET_PAR(iommu->base, 0);
+		SET_V2PCFG(iommu->base, 0, 0);
+		SET_M(iommu->base, 0, 0);
+		__disable_clocks(iommu);
 
-	if (!par) {
-		pr_err("Invalid PAR value detected\n");
-		return -ENODEV;
+		if (!par) {
+			pr_err("Invalid PAR value detected\n");
+			return -ENODEV;
+		}
 	}
 
 	ret = devm_request_threaded_irq(iommu->dev, iommu->irq, NULL,

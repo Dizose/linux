@@ -49,6 +49,9 @@ struct msm_priv;
  * context_map: Bitmap to track allocated context banks
  * power_lost: Client has collapsed the embedded IOMMU; protected by msm_iommu_lock
  * mirror_ctx1: Context bank 1 mirrors the domain (VCODEC port A)
+ * boot_active: The boot loader left the client running. The clocks are held
+ *		and the registers left alone until the client attaches a domain;
+ *		protected by msm_iommu_lock
  */
 struct msm_iommu_dev {
 	void __iomem *base;
@@ -66,6 +69,7 @@ struct msm_iommu_dev {
 	struct notifier_block power_nb;
 	struct msm_priv *domain;
 	bool mirror_ctx1;
+	bool boot_active;
 
 	struct iommu_device iommu;
 };
