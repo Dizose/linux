@@ -44,6 +44,12 @@ struct mdp4_kms {
 
 	struct mdp_irq error_handler;
 
+	/* timing of the last commit, printed with an underrun (mdp4_irq.c) */
+	struct {
+		ktime_t begin, flush, vsync, changed;
+		u32 planes, old_planes;
+	} diag;
+
 	bool rpm_enabled;
 
 	/* empty/blank cursor bo to use when cursor is "disabled" */

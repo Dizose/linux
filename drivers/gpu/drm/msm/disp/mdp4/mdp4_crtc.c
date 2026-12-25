@@ -16,6 +16,17 @@
 #include <drm/drm_vblank.h>
 
 #include "mdp4_kms.h"
+
+/*
+ * Upstream re-flushes the overlay on every underrun.  The flush can land in
+ * the middle of a commit that is still writing pipe registers, so this was
+ * made a knob for the GT-I9515 underrun tests.  Measured: the same underruns
+ * and "vblank time out" counts either way, so the upstream behaviour stays.
+ */
+static bool mdp4_err_reflush = true;
+module_param(mdp4_err_reflush, bool, 0644);
+MODULE_PARM_DESC(mdp4_err_reflush, "Re-flush the overlay after an underrun (upstream behaviour)");
+
 /*
  * Flush bits of pipes removed by a commit.  Only needed when the mixer is left
  * with nothing at all (a mixer-only flush never completes then).  While other
@@ -31,6 +42,9 @@ static bool mdp4_border = true;
 module_param(mdp4_border, bool, 0644);
 MODULE_PARM_DESC(mdp4_border, "Put the border generator below layers that do not cover the screen");
 
+static unsigned int mdp4_flush_timeouts;
+module_param(mdp4_flush_timeouts, uint, 0444);
+MODULE_PARM_DESC(mdp4_flush_timeouts, "Commits whose overlay flush did not complete in 50 ms");
 #include "msm_gem.h"
 
 struct mdp4_crtc {
@@ -416,6 +430,7 @@ static void mdp4_crtc_atomic_begin(struct drm_crtc *crtc,
 {
 	struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
 	DBG("%s: begin", mdp4_crtc->name);
+	get_kms(crtc)->diag.begin = ktime_get();
 }
 
 static void mdp4_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -424,6 +439,7 @@ static void mdp4_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
 	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
 	struct drm_device *dev = crtc->dev;
+	struct mdp4_kms *mdp4_kms = get_kms(crtc);
 	unsigned long flags;
 
 	DBG("%s: event: %p", mdp4_crtc->name, crtc->state->event);
@@ -437,6 +453,14 @@ static void mdp4_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	blend_setup(crtc);
 	crtc_flush(crtc, crtc->state->active ? old_crtc_state->plane_mask : 0);
+
+	mdp4_kms->diag.flush = ktime_get();
+	if (mdp4_kms->diag.planes != crtc->state->plane_mask) {
+		mdp4_kms->diag.old_planes = mdp4_kms->diag.planes;
+		mdp4_kms->diag.planes = crtc->state->plane_mask;
+		mdp4_kms->diag.changed = mdp4_kms->diag.flush;
+	}
+
 	request_pending(crtc, PENDING_FLIP);
 }
 
@@ -616,7 +640,8 @@ static void mdp4_crtc_err_irq(struct mdp_irq *irq, uint32_t irqstatus)
 	struct mdp4_crtc *mdp4_crtc = container_of(irq, struct mdp4_crtc, err);
 	struct drm_crtc *crtc = &mdp4_crtc->base;
 	DBG("%s: error: %08x", mdp4_crtc->name, irqstatus);
-	crtc_flush(crtc, 0);
+	if (mdp4_err_reflush)
+		crtc_flush(crtc, 0);
 }
 
 static void mdp4_crtc_wait_for_flush_done(struct drm_crtc *crtc)
@@ -626,6 +651,7 @@ static void mdp4_crtc_wait_for_flush_done(struct drm_crtc *crtc)
 	struct mdp4_kms *mdp4_kms = get_kms(crtc);
 	wait_queue_head_t *queue = drm_crtc_vblank_waitqueue(crtc);
 	ktime_t deadline;
+	u32 pending;
 	int ret;
 
 	if (!mdp4_crtc->flushed_mask)
@@ -655,8 +681,12 @@ static void mdp4_crtc_wait_for_flush_done(struct drm_crtc *crtc)
 			break;
 	}
 
-	if (mdp4_read(mdp4_kms, REG_MDP4_OVERLAY_FLUSH) & mdp4_crtc->flushed_mask)
-		dev_warn(dev->dev, "vblank time out, crtc=%s\n", mdp4_crtc->base.name);
+	pending = mdp4_read(mdp4_kms, REG_MDP4_OVERLAY_FLUSH);
+	if (pending & mdp4_crtc->flushed_mask) {
+		WRITE_ONCE(mdp4_flush_timeouts, mdp4_flush_timeouts + 1);
+		dev_warn(dev->dev, "vblank time out, crtc=%s flush=%08x pending=%08x\n",
+			 mdp4_crtc->base.name, mdp4_crtc->flushed_mask, pending);
+	}
 
 	mdp4_crtc->flushed_mask = 0;
 
