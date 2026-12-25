@@ -25,6 +25,7 @@
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/vmalloc.h>
 
 #include "qcom_common.h"
 #include "remoteproc_internal.h"
@@ -157,9 +158,24 @@ static int wcnss_load(struct rproc *rproc, const struct firmware *fw)
 	struct qcom_wcnss *wcnss = rproc->priv;
 	int ret;
 
+	/*
+	 * TrustZone locks this memory when it starts the processor.  Do not
+	 * keep it mapped: a speculative read of the CPU would then hit the
+	 * memory protection.
+	 */
+	wcnss->mem_region = ioremap_wc(wcnss->mem_phys, wcnss->mem_size);
+	if (!wcnss->mem_region) {
+		dev_err(wcnss->dev, "unable to map the firmware memory\n");
+		return -EBUSY;
+	}
+
 	ret = qcom_mdt_load(wcnss->dev, fw, rproc->firmware, WCNSS_PAS_ID,
 			    wcnss->mem_region, wcnss->mem_phys,
 			    wcnss->mem_size, &wcnss->mem_reloc);
+	iounmap(wcnss->mem_region);
+	wcnss->mem_region = NULL;
+	/* iounmap() leaves the TLB entries for later: drop them now */
+	vm_unmap_aliases();
 	if (ret)
 		return ret;
 
@@ -260,7 +276,8 @@ static int wcnss_start(struct rproc *rproc)
 	ret = qcom_scm_pas_auth_and_reset(WCNSS_PAS_ID);
 	if (ret) {
 		dev_err(wcnss->dev,
-			"failed to authenticate image and release reset\n");
+			"failed to authenticate image and release reset (%d)\n",
+			ret);
 		goto disable_iris;
 	}
 
@@ -319,6 +336,10 @@ static void *wcnss_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_io
 {
 	struct qcom_wcnss *wcnss = rproc->priv;
 	int offset;
+
+	/* Only mapped while the firmware is loaded, see wcnss_load() */
+	if (!wcnss->mem_region)
+		return NULL;
 
 	offset = da - wcnss->mem_reloc;
 	if (offset < 0 || offset + len > wcnss->mem_size)
@@ -534,11 +555,6 @@ static int wcnss_alloc_memory_region(struct qcom_wcnss *wcnss)
 
 	wcnss->mem_phys = wcnss->mem_reloc = res.start;
 	wcnss->mem_size = resource_size(&res);
-	wcnss->mem_region = devm_ioremap_wc(wcnss->dev, wcnss->mem_phys, wcnss->mem_size);
-	if (IS_ERR(wcnss->mem_region)) {
-		dev_err(wcnss->dev, "unable to map memory region: %pR\n", &res);
-		return PTR_ERR(wcnss->mem_region);
-	}
 
 	return 0;
 }
