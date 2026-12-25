@@ -56,12 +56,17 @@
 		#size-cells = <1>;
 		ranges;
 
-		ramoops@88d00000 {
+		/*
+		 * Same place and format as the stock ram_console (0x8fd00000,
+		 * 1 MiB, ECC 16 bytes per 128-byte block, signature DBGC): one
+		 * console zone over the whole region, so TWRP's 3.4 kernel shows
+		 * this kernel's log in /proc/last_kmsg after a reset into it.
+		 */
+		ramoops@8fd00000 {
 			compatible = "ramoops";
-			reg = <0x88d00000 0x100000>;
-			record-size = <0x20000>;
-			console-size = <0x20000>;
-			ftrace-size = <0x20000>;
+			reg = <0x8fd00000 0x100000>;
+			console-size = <0x100000>;
+			ecc-size = <16>;
 		};
 
 		/*
