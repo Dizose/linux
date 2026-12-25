@@ -245,6 +245,8 @@ struct qup_i2c_dev {
 	struct qup_i2c_block	blk;
 
 	struct i2c_msg		*msg;
+	/* v1: short write to send right before the read in msg, or NULL */
+	struct i2c_msg		*wr_msg;
 	/* Current posion in user message buffer */
 	int			pos;
 	/* I2C protocol errors */
@@ -966,18 +968,44 @@ static void qup_i2c_read_rx_fifo_v1(struct qup_i2c_dev *qup)
 		blk->rx_bytes_read = true;
 }
 
+/* Queue one FIFO entry; they are written out in pairs */
+static void qup_i2c_put_entry_v1(struct qup_i2c_dev *qup, u32 *pair, int *idx,
+				 u32 entry)
+{
+	if (*idx & 1)
+		writel(*pair | entry << QUP_MSW_SHIFT,
+		       qup->base + QUP_OUT_FIFO_BASE);
+	else
+		*pair = entry;
+	(*idx)++;
+}
+
 static void qup_i2c_write_rx_tags_v1(struct qup_i2c_dev *qup)
 {
 	struct i2c_msg *msg = qup->msg;
-	u32 addr, len, val;
+	struct i2c_msg *wr = qup->wr_msg;
+	int idx = 0;
+	u32 pair = 0, len;
+	u16 i;
 
-	addr = i2c_8bit_addr_from_msg(msg);
+	if (wr) {
+		qup_i2c_put_entry_v1(qup, &pair, &idx, QUP_TAG_START |
+				     i2c_8bit_addr_from_msg(wr));
+		for (i = 0; i < wr->len; i++)
+			qup_i2c_put_entry_v1(qup, &pair, &idx,
+					     QUP_TAG_DATA | wr->buf[i]);
+	}
 
 	/* 0 is used to specify a length 256 (QUP_READ_LIMIT) */
 	len = (msg->len == QUP_READ_LIMIT) ? 0 : msg->len;
 
-	val = ((QUP_TAG_REC | len) << QUP_MSW_SHIFT) | QUP_TAG_START | addr;
-	writel(val, qup->base + QUP_OUT_FIFO_BASE);
+	qup_i2c_put_entry_v1(qup, &pair, &idx, QUP_TAG_START |
+			     i2c_8bit_addr_from_msg(msg));
+	qup_i2c_put_entry_v1(qup, &pair, &idx, QUP_TAG_REC | len);
+
+	/* Write out the last odd value */
+	if (idx & 1)
+		writel(pair, qup->base + QUP_OUT_FIFO_BASE);
 }
 
 static void qup_i2c_conf_v1(struct qup_i2c_dev *qup)
@@ -1083,9 +1111,25 @@ static int qup_i2c_read_one(struct qup_i2c_dev *qup)
 
 	qup->pos = 0;
 	blk->total_tx_len = 2;
+	if (qup->wr_msg)
+		blk->total_tx_len += qup->wr_msg->len + 1;
 	blk->total_rx_len = qup->msg->len;
 
 	return qup_i2c_conf_xfer_v1(qup, true);
+}
+
+/*
+ * A short write followed by a read from the same device, such as a register
+ * read: it fits into the FIFO as a whole. Send it as one transfer with a
+ * repeated start, because qup_i2c_write_one() ends with a stop, and there are
+ * devices that then take the write for a complete command.
+ */
+static bool qup_i2c_is_write_read_v1(struct qup_i2c_dev *qup,
+				     struct i2c_msg *msgs, int num)
+{
+	return num > 1 && !(msgs[0].flags & I2C_M_RD) &&
+	       (msgs[1].flags & I2C_M_RD) && msgs[0].addr == msgs[1].addr &&
+	       msgs[0].len + 3 <= qup->out_fifo_sz;
 }
 
 static int qup_i2c_xfer(struct i2c_adapter *adap,
@@ -1115,6 +1159,10 @@ static int qup_i2c_xfer(struct i2c_adapter *adap,
 			ret = -EIO;
 			goto out;
 		}
+
+		qup->wr_msg = NULL;
+		if (qup_i2c_is_write_read_v1(qup, &msgs[idx], num - idx))
+			qup->wr_msg = &msgs[idx++];
 
 		if (qup_i2c_check_msg_len(&msgs[idx])) {
 			ret = -EINVAL;
