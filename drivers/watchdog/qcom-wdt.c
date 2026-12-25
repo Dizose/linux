@@ -13,6 +13,16 @@
 #include <linux/platform_device.h>
 #include <linux/watchdog.h>
 
+/*
+ * jflte: start the watchdog at probe. The watchdog core then pets it from
+ * the kernel until userspace (watchdogd) opens it, so a freeze at any point
+ * of the boot resets the board (into recovery: unclean-reset-mode) instead
+ * of leaving it on a black screen until the buttons are pressed.
+ */
+static bool start_at_boot = true;
+module_param(start_at_boot, bool, 0444);
+MODULE_PARM_DESC(start_at_boot, "Start the watchdog at probe (kernel pets it until userspace opens it)");
+
 enum wdt_reg {
 	WDT_RST,
 	WDT_EN,
@@ -328,7 +338,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	 * might use different ones and set running bit
 	 * to inform the WDT subsystem to ping the WDT
 	 */
-	if (qcom_wdt_is_running(&wdt->wdd)) {
+	if (qcom_wdt_is_running(&wdt->wdd) || start_at_boot) {
 		qcom_wdt_start(&wdt->wdd);
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
