@@ -33,6 +33,11 @@ struct mdp4_kms {
 	struct clk *pclk;
 	struct clk *lut_clk;
 	struct clk *axi_clk;
+	/* optional RPM votes for scanout bandwidth, see mdp4_bw_apply() */
+	struct clk *mmfab_clk;
+	struct clk *ebi1_clk;
+	bool mmfab_on, ebi1_on;
+	u32 read_cnfg;
 	struct mutex clock_lock;
 	bool inherited_display_clocks_held;
 	unsigned int crtc_bus_count;
@@ -155,6 +160,7 @@ int mdp4_disable(struct mdp4_kms *mdp4_kms);
 int mdp4_enable(struct mdp4_kms *mdp4_kms);
 void mdp4_inherited_display_clocks_put(struct mdp4_kms *mdp4_kms);
 void mdp4_crtc_bus_get(struct mdp4_kms *mdp4_kms);
+void mdp4_bw_apply(struct mdp4_kms *mdp4_kms, bool on);
 void mdp4_crtc_bus_put(struct mdp4_kms *mdp4_kms);
 
 void mdp4_set_irqmask(struct mdp_kms *mdp_kms, uint32_t irqmask,

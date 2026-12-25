@@ -15,6 +15,99 @@
 #include "msm_mmu.h"
 #include "mdp4_kms.h"
 
+/*
+ * Scanout bandwidth knobs (GT-I9515: PRIMARY_INTF underruns, a blue frame,
+ * as soon as two full-screen planes are staged).  All of them are re-applied
+ * on every CRTC enable (screen on); only mdp4_axi_rd changes the defaults.
+ *
+ * mdp4_read_cnfg: READ_CNFG, the max pending AXI reads.  The downstream
+ *   driver keeps 0x02222 (3 pending) and notes that 8 pending should be used
+ *   when the MDP clock is not below the AXI clock.
+ * mdp4_mmfab_hz / mdp4_ebi1_hz: RPM votes for the MM fabric and EBI1 while
+ *   the CRTC is on (downstream votes them through msm_bus); 0 = no vote, the
+ *   clocks then stay at the clk-rpm handoff request.
+ */
+static unsigned int mdp4_read_cnfg = 0x02222;
+module_param(mdp4_read_cnfg, uint, 0644);
+MODULE_PARM_DESC(mdp4_read_cnfg, "MDP4 READ_CNFG (max pending reads)");
+static unsigned long mdp4_mmfab_hz;
+module_param(mdp4_mmfab_hz, ulong, 0644);
+MODULE_PARM_DESC(mdp4_mmfab_hz, "MM fabric RPM vote while scanning out (0: none)");
+static unsigned long mdp4_ebi1_hz;
+module_param(mdp4_ebi1_hz, ulong, 0644);
+MODULE_PARM_DESC(mdp4_ebi1_hz, "EBI1 RPM vote while scanning out (0: none)");
+
+/*
+ * mdp4_axi_rd: AXI read client to port map (0x404; downstream decodes bit 0
+ * VG1, 2 VG2, 4 RGB1, 7 RGB2, 12 DMA_P, 19 DMA_E as "on port 1").  The
+ * bootloader leaves 0x00010000: every pipe reads through port 0 and its
+ * IOMMU.  Underruns per 10 s on the GT-I9515, home screen with the shade
+ * open (four planes staged), several runs each:
+ *   0x00010000 (all on port 0)                 ~550
+ *   0x00010015 (VG1, VG2, RGB1 on port 1)       ~550
+ *   0x00010005 (VG1, VG2 on port 1)             0-74, mostly 0
+ *   0x00010085 (VG1, VG2, RGB2 on port 1)       0-80, mostly 0
+ * Bit 7 (downstream's RGB2) does not stick here: 0x00010085 reads back as
+ * 0x00010005, so both rows are the same setting.  The base layer pipe RGB1
+ * starves when it shares a port with the VG pipes: VG1 and VG2 go to port 1,
+ * RGB1 and RGB2 stay on port 0.  -1 = leave the bootloader value.
+ */
+static int mdp4_axi_rd = 0x00010005;
+module_param(mdp4_axi_rd, int, 0644);
+MODULE_PARM_DESC(mdp4_axi_rd, "MDP4 AXI read port map, applied on screen on (-1: leave)");
+
+static void mdp4_bus_vote(struct clk *clk, bool *on, unsigned long hz)
+{
+	if (!clk)
+		return;
+
+	if (!hz) {
+		if (*on)
+			clk_disable_unprepare(clk);
+		*on = false;
+		return;
+	}
+
+	clk_set_rate(clk, hz);
+	if (!*on && !clk_prepare_enable(clk))
+		*on = true;
+}
+
+/* Called with the MDP clocks on (CRTC enable) and before they go off. */
+void mdp4_bw_apply(struct mdp4_kms *mdp4_kms, bool on)
+{
+	struct device *dev = mdp4_kms->dev->dev;
+
+	if (!on) {
+		mdp4_bus_vote(mdp4_kms->mmfab_clk, &mdp4_kms->mmfab_on, 0);
+		mdp4_bus_vote(mdp4_kms->ebi1_clk, &mdp4_kms->ebi1_on, 0);
+		return;
+	}
+
+	mdp4_bus_vote(mdp4_kms->mmfab_clk, &mdp4_kms->mmfab_on, mdp4_mmfab_hz);
+	mdp4_bus_vote(mdp4_kms->ebi1_clk, &mdp4_kms->ebi1_on, mdp4_ebi1_hz);
+
+	if (mdp4_kms->read_cnfg != mdp4_read_cnfg)
+		dev_info(dev, "READ_CNFG %05x -> %05x\n",
+			 mdp4_kms->read_cnfg, mdp4_read_cnfg);
+	mdp4_kms->read_cnfg = mdp4_read_cnfg;
+	mdp4_write(mdp4_kms, REG_MDP4_READ_CNFG, mdp4_kms->read_cnfg);
+
+	/* no pipe fetches yet: the encoder is enabled after the CRTC */
+	if (mdp4_axi_rd >= 0 && mdp4_read(mdp4_kms, 0x404) != (u32)mdp4_axi_rd) {
+		dev_info(dev, "axi rd map %08x -> %08x\n",
+			 mdp4_read(mdp4_kms, 0x404), (u32)mdp4_axi_rd);
+		mdp4_write(mdp4_kms, 0x404, mdp4_axi_rd);
+	}
+
+	if (mdp4_mmfab_hz || mdp4_ebi1_hz)
+		dev_info(dev, "bus vote: mmfab %lu (%d) ebi1 %lu (%d)\n",
+			 mdp4_kms->mmfab_clk ? clk_get_rate(mdp4_kms->mmfab_clk) : 0,
+			 mdp4_kms->mmfab_on,
+			 mdp4_kms->ebi1_clk ? clk_get_rate(mdp4_kms->ebi1_clk) : 0,
+			 mdp4_kms->ebi1_on);
+}
+
 static int mdp4_hw_init(struct msm_kms *kms)
 {
 	struct mdp4_kms *mdp4_kms = to_mdp4_kms(to_mdp_kms(kms));
@@ -32,8 +125,13 @@ static int mdp4_hw_init(struct msm_kms *kms)
 
 	mdp4_write(mdp4_kms, REG_MDP4_PORTMAP_MODE, 0x3);
 
-	/* max read pending cmd config, 3 pending requests: */
-	mdp4_write(mdp4_kms, REG_MDP4_READ_CNFG, 0x02222);
+	/* max read pending cmd config, 3 pending requests by default: */
+	mdp4_kms->read_cnfg = mdp4_read_cnfg;
+	mdp4_write(mdp4_kms, REG_MDP4_READ_CNFG, mdp4_kms->read_cnfg);
+	/* AXI read/write client to port maps, left as the hardware has them */
+	dev_info(dev->dev, "axi 400=%08x rd=%08x wr=%08x read_cnfg=%05x\n",
+		 mdp4_read(mdp4_kms, 0x400), mdp4_read(mdp4_kms, 0x404),
+		 mdp4_read(mdp4_kms, 0x408), mdp4_kms->read_cnfg);
 
 	clk = clk_get_rate(mdp4_kms->clk);
 
@@ -647,6 +745,13 @@ static int mdp4_probe(struct platform_device *pdev)
 	mdp4_kms->lut_clk = devm_clk_get_optional(&pdev->dev, "lut_clk");
 	if (IS_ERR(mdp4_kms->lut_clk))
 		return dev_err_probe(dev, PTR_ERR(mdp4_kms->lut_clk), "failed to get lut_clk\n");
+
+	mdp4_kms->mmfab_clk = devm_clk_get_optional(&pdev->dev, "mmfab_clk");
+	if (IS_ERR(mdp4_kms->mmfab_clk))
+		mdp4_kms->mmfab_clk = NULL;
+	mdp4_kms->ebi1_clk = devm_clk_get_optional(&pdev->dev, "ebi1_clk");
+	if (IS_ERR(mdp4_kms->ebi1_clk))
+		mdp4_kms->ebi1_clk = NULL;
 
 	mdp4_inherited_display_clocks_get(mdp4_kms);
 

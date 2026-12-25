@@ -1201,6 +1201,31 @@
 };
 
 &mdp {
+	/*
+	 * MM fabric and EBI1 RPM clocks for scanout bandwidth votes (msm_bus
+	 * does this downstream); voted only when msm.mdp4_mmfab_hz and
+	 * msm.mdp4_ebi1_hz are set.
+	 */
+	clocks = <&mmcc MDP_CLK>,
+		 <&mmcc MDP_AHB_CLK>,
+		 <&mmcc MDP_AXI_CLK>,
+		 <&mmcc MDP_LUT_CLK>,
+		 <&mmcc HDMI_TV_CLK>,
+		 <&mmcc MDP_TV_CLK>,
+		 <&mmcc LVDS_CLK>,
+		 <&rpmcc RPM_PXO_CLK>,
+		 <&rpmcc RPM_MM_FABRIC_CLK>,
+		 <&rpmcc RPM_EBI1_CLK>;
+	clock-names = "core_clk",
+		      "iface_clk",
+		      "bus_clk",
+		      "lut_clk",
+		      "hdmi_clk",
+		      "tv_clk",
+		      "lcdc_clk",
+		      "pxo",
+		      "mmfab_clk",
+		      "ebi1_clk";
 	status = "okay";
 };
 

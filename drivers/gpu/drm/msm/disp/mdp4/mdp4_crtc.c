@@ -342,6 +342,7 @@ static void mdp4_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 
 	mdp_irq_unregister(&mdp4_kms->base, &mdp4_crtc->err);
+	mdp4_bw_apply(mdp4_kms, false);
 	mdp4_disable(mdp4_kms);
 	mdp4_crtc_bus_put(mdp4_kms);
 
@@ -371,6 +372,7 @@ static void mdp4_crtc_atomic_enable(struct drm_crtc *crtc,
 	mdp4_enable(mdp4_kms);
 	mdp4_crtc_bus_get(mdp4_kms);
 	mdp4_inherited_display_clocks_put(mdp4_kms);
+	mdp4_bw_apply(mdp4_kms, true);
 
 	/* Restore vblank irq handling after power is enabled */
 	drm_crtc_vblank_on(crtc);
