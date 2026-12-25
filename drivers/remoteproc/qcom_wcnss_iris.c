@@ -94,7 +94,25 @@ void qcom_iris_disable(struct qcom_iris *iris)
 	regulator_bulk_disable(iris->num_vregs, iris->vregs);
 }
 
+/*
+ * WCN3680 on the APQ8064 Riva (Samsung GT-I9515, jfvelte): the vendor
+ * wcnss_riva.c powers it like the other Riva irises, vddpa 2.9-3.0 V and
+ * vdddig 1.3 V (S1 of the PM8917 itself), not the 3.3 V / 1.8 V of the
+ * Pronto-era WCN3680 entry above. 48 MHz XO as in its board file.
+ */
+static const struct iris_data wcn3680_riva_data = {
+	.vregs = (struct wcnss_vreg_info[]) {
+		{ "vddxo",  1800000, 1800000, 10000 },
+		{ "vddrfa", 1300000, 1300000, 100000 },
+		{ "vddpa",  2900000, 3000000, 515000 },
+		{ "vdddig", 1300000, 1300000, 10000 },
+	},
+	.num_vregs = 4,
+	.use_48mhz_xo = true,
+};
+
 static const struct of_device_id iris_of_match[] = {
+	{ .compatible = "samsung,jfvelte-wcn3680", .data = &wcn3680_riva_data },
 	{ .compatible = "qcom,wcn3620", .data = &wcn3620_data },
 	{ .compatible = "qcom,wcn3660", .data = &wcn3660_data },
 	{ .compatible = "qcom,wcn3660b", .data = &wcn3680_data },
