@@ -75,17 +75,21 @@ static void __clk_hfpll_enable(struct clk_hw *hw)
 	/* De-assert active-low PLL reset. */
 	regmap_update_bits(regmap, hd->mode_reg, PLL_RESET_N, PLL_RESET_N);
 
-	/* Wait for PLL to lock. */
+	/*
+	 * Wait for the PLL to lock.  The lock bit is set once it has, which
+	 * takes 4 to 8 us on an APQ8064: waiting for it to be clear let the
+	 * CPU onto a PLL that was still settling, or, when the PLL was quicker
+	 * than the first read, stalled it for the whole timeout.  The
+	 * downstream kernel does not trust the bit on this SoC and always
+	 * waits 60 us: do that too, then give a slow PLL some more time.  This
+	 * runs with interrupts off, so do not wait long for one that cannot
+	 * lock: the L2 one is first enabled with L = 0.
+	 */
+	udelay(60);
 	if (hd->status_reg)
-		/*
-		 * Busy wait. Should never timeout, we add a timeout to
-		 * prevent any sort of stall.
-		 */
-		regmap_read_poll_timeout(regmap, hd->status_reg, val,
-					 !(val & BIT(hd->lock_bit)), 0,
-					 100 * USEC_PER_MSEC);
-	else
-		udelay(60);
+		regmap_read_poll_timeout_atomic(regmap, hd->status_reg, val,
+						val & BIT(hd->lock_bit), 0,
+						100);
 
 	/* Enable PLL output. */
 	regmap_update_bits(regmap, hd->mode_reg, PLL_OUTCTRL, PLL_OUTCTRL);
