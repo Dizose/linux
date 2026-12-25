@@ -93,11 +93,4 @@ struct msm_iommu_ctx_dev {
 	struct list_head list;
 };
 
-/*
- * Interrupt handler for the IOMMU context fault interrupt. Hooking the
- * interrupt is not supported in the API yet, but this will print an error
- * message and dump useful IOMMU registers.
- */
-irqreturn_t msm_iommu_fault_handler(int irq, void *dev_id);
-
 #endif

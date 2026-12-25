@@ -5,6 +5,7 @@
  */
 
 #define pr_fmt(fmt)	KBUILD_MODNAME ": " fmt
+#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -17,6 +18,7 @@
 #include <linux/interrupt.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/iommu.h>
@@ -336,8 +338,12 @@ static void __program_context(void __iomem *base, int ctx,
 	/* Enable context fault interrupt */
 	SET_CFEIE(base, ctx, 1);
 
-	/* Stall access on a context fault and let the handler deal with it */
-	SET_CFCFG(base, ctx, 1);
+	/*
+	 * Terminate an access that faults, so that a read brings zeros. A
+	 * stalled one would block the bus port of its master, even after the
+	 * master has been switched off and on again.
+	 */
+	SET_CFCFG(base, ctx, 0);
 
 	/* Redirect all cacheable requests to L2 slave port. */
 	SET_RCISH(base, ctx, 1);
@@ -740,31 +746,6 @@ fail:
 	return ret;
 }
 
-static void print_ctx_regs(void __iomem *base, int ctx)
-{
-	unsigned int fsr = GET_FSR(base, ctx);
-	pr_err("FAR    = %08x    PAR    = %08x\n",
-	       GET_FAR(base, ctx), GET_PAR(base, ctx));
-	pr_err("FSR    = %08x [%s%s%s%s%s%s%s%s%s%s]\n", fsr,
-			(fsr & 0x02) ? "TF " : "",
-			(fsr & 0x04) ? "AFF " : "",
-			(fsr & 0x08) ? "APF " : "",
-			(fsr & 0x10) ? "TLBMF " : "",
-			(fsr & 0x20) ? "HTWDEEF " : "",
-			(fsr & 0x40) ? "HTWSEEF " : "",
-			(fsr & 0x80) ? "MHF " : "",
-			(fsr & 0x10000) ? "SL " : "",
-			(fsr & 0x40000000) ? "SS " : "",
-			(fsr & 0x80000000) ? "MULTI " : "");
-
-	pr_err("FSYNR0 = %08x    FSYNR1 = %08x\n",
-	       GET_FSYNR0(base, ctx), GET_FSYNR1(base, ctx));
-	pr_err("TTBR0  = %08x    TTBR1  = %08x\n",
-	       GET_TTBR0(base, ctx), GET_TTBR1(base, ctx));
-	pr_err("SCTLR  = %08x    ACTLR  = %08x\n",
-	       GET_SCTLR(base, ctx), GET_ACTLR(base, ctx));
-}
-
 static int insert_iommu_master(struct device *dev,
 				struct msm_iommu_dev **iommu,
 				const struct of_phandle_args *spec)
@@ -820,39 +801,56 @@ fail:
 	return ret;
 }
 
-irqreturn_t msm_iommu_fault_handler(int irq, void *dev_id)
+static irqreturn_t msm_iommu_fault_handler(int irq, void *dev_id)
 {
+	static DEFINE_RATELIMIT_STATE(limit, 5 * HZ, 5);
 	struct msm_iommu_dev *iommu = dev_id;
-	unsigned int fsr;
-	int i, ret;
+	struct {
+		unsigned int fsr, far, fsynr0, fsynr1;
+	} fault[4] = {};
+	unsigned int count = min_t(unsigned int, iommu->ncb, ARRAY_SIZE(fault));
+	irqreturn_t ret = IRQ_NONE;
+	unsigned long flags;
+	unsigned int i;
 
-	spin_lock(&msm_iommu_lock);
-
-	if (!iommu) {
-		pr_err("Invalid device ID in context interrupt handler\n");
-		goto fail;
+	spin_lock_irqsave(&msm_iommu_lock, flags);
+	if (__enable_clocks(iommu)) {
+		spin_unlock_irqrestore(&msm_iommu_lock, flags);
+		return IRQ_NONE;
 	}
-
-	pr_err("Unexpected IOMMU page fault!\n");
-	pr_err("base = %08x\n", (unsigned int)iommu->base);
-
-	ret = __enable_clocks(iommu);
-	if (ret)
-		goto fail;
-
-	for (i = 0; i < iommu->ncb; i++) {
-		fsr = GET_FSR(iommu->base, i);
-		if (fsr) {
-			pr_err("Fault occurred in context %d.\n", i);
-			pr_err("Interesting registers:\n");
-			print_ctx_regs(iommu->base, i);
-			SET_FSR(iommu->base, i, 0x4000000F);
-		}
+	for (i = 0; i < count; i++) {
+		fault[i].fsr = GET_FSR(iommu->base, i);
+		if (!fault[i].fsr)
+			continue;
+		fault[i].far = GET_FAR(iommu->base, i);
+		fault[i].fsynr0 = GET_FSYNR0(iommu->base, i);
+		fault[i].fsynr1 = GET_FSYNR1(iommu->base, i);
+		SET_FSR(iommu->base, i, fault[i].fsr);
+		ret = IRQ_HANDLED;
 	}
 	__disable_clocks(iommu);
-fail:
-	spin_unlock(&msm_iommu_lock);
-	return 0;
+	spin_unlock_irqrestore(&msm_iommu_lock, flags);
+
+	for (i = 0; i < count; i++) {
+		if (fault[i].fsr && __ratelimit(&limit))
+			dev_err(iommu->dev, "context %u: page fault at %08x, FSR %08x [%s%s%s%s%s%s%s%s%s%s], FSYNR %08x %08x\n",
+				i, fault[i].far, fault[i].fsr,
+				(fault[i].fsr & 0x02) ? "TF " : "",
+				(fault[i].fsr & 0x04) ? "AFF " : "",
+				(fault[i].fsr & 0x08) ? "APF " : "",
+				(fault[i].fsr & 0x10) ? "TLBMF " : "",
+				(fault[i].fsr & 0x20) ? "HTWDEEF " : "",
+				(fault[i].fsr & 0x40) ? "HTWSEEF " : "",
+				(fault[i].fsr & 0x80) ? "MHF " : "",
+				(fault[i].fsr & 0x10000) ? "SL " : "",
+				(fault[i].fsr & 0x40000000) ? "SS " : "",
+				(fault[i].fsr & 0x80000000) ? "MULTI " : "",
+				fault[i].fsynr0, fault[i].fsynr1);
+	}
+	/* Faults come in swarms, and the master goes on. Do not keep a CPU busy. */
+	if (ret == IRQ_HANDLED)
+		msleep(20);
+	return ret;
 }
 
 static struct iommu_ops msm_iommu_ops = {
@@ -968,7 +966,7 @@ static int msm_iommu_probe(struct platform_device *pdev)
 	ret = devm_request_threaded_irq(iommu->dev, iommu->irq, NULL,
 					msm_iommu_fault_handler,
 					IRQF_ONESHOT | IRQF_SHARED,
-					"msm_iommu_secure_irpt_handler",
+					"msm_iommu_fault",
 					iommu);
 	if (ret) {
 		pr_err("Request IRQ %d failed with ret=%d\n", iommu->irq, ret);

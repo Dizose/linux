@@ -1815,8 +1815,8 @@
 			    <&mmcc MDP_AXI_CLK>;
 			reg = <0x07500000 0x100000>;
 			interrupts =
-			    <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH>,
-			    <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>;
+			    <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>,
+			    <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
 			qcom,boot-active;
 		};
@@ -1832,8 +1832,8 @@
 			    <&mmcc MDP_AXI_CLK>;
 			reg = <0x07600000 0x100000>;
 			interrupts =
-			    <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
-			    <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
+			    <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
+			    <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
 			qcom,boot-active;
 		};
@@ -1849,8 +1849,8 @@
 			    <&mmcc VFE_AXI_CLK>;
 			reg = <0x07900000 0x100000>;
 			interrupts =
-			    <GIC_SPI 86 IRQ_TYPE_LEVEL_HIGH>,
-			    <GIC_SPI 85 IRQ_TYPE_LEVEL_HIGH>;
+			    <GIC_SPI 54 IRQ_TYPE_LEVEL_HIGH>,
+			    <GIC_SPI 53 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
 		};
 
@@ -1862,8 +1862,8 @@
 			clocks = <&mmcc SMMU_AHB_CLK>,
 				 <&mmcc VCODEC_AXI_A_CLK>;
 			clock-names = "smmu_pclk", "iommu_clk";
-			interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
 			status = "okay";
 		};
@@ -1875,8 +1875,8 @@
 			clocks = <&mmcc SMMU_AHB_CLK>,
 				 <&mmcc VCODEC_AXI_B_CLK>;
 			clock-names = "smmu_pclk", "iommu_clk";
-			interrupts = <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <2>;
 			status = "okay";
 		};
@@ -1892,8 +1892,8 @@
 			    <&mmcc GFX3D_AXI_CLK>;
 			reg = <0x07c00000 0x100000>;
 			interrupts =
-			    <GIC_SPI 69 IRQ_TYPE_LEVEL_HIGH>,
-			    <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>;
+			    <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>,
+			    <GIC_SPI 69 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <3>;
 		};
 
@@ -1908,8 +1908,8 @@
 			    <&mmcc GFX3D_AXI_CLK>;
 			reg = <0x07d00000 0x100000>;
 			interrupts =
-			    <GIC_SPI 210 IRQ_TYPE_LEVEL_HIGH>,
-			    <GIC_SPI 211 IRQ_TYPE_LEVEL_HIGH>;
+			    <GIC_SPI 211 IRQ_TYPE_LEVEL_HIGH>,
+			    <GIC_SPI 210 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ncb = <3>;
 		};
 
