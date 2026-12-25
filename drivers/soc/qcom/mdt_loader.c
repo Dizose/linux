@@ -17,6 +17,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
+#include <linux/unaligned.h>
 
 static bool mdt_header_valid(const struct firmware *fw)
 {
@@ -138,6 +139,23 @@ ssize_t qcom_mdt_get_size(const struct firmware *fw)
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
 
+/*
+ * True when the data after the ELF header is a v3 MBN hash segment header for
+ * the hash program header that covers all of the rest of the .mdt.
+ */
+static bool mdt_hash_packed_longer(const struct firmware *fw, size_t ehdr_size,
+				   const struct elf32_phdr *hash)
+{
+	const u8 *h = fw->data + ehdr_size;
+
+	if (fw->size < ehdr_size + 40)
+		return false;
+
+	return get_unaligned_le32(h + 4) == 3 &&
+	       get_unaligned_le32(h + 12) == hash->p_paddr + 40 &&
+	       get_unaligned_le32(h + 16) + 40 == fw->size - ehdr_size;
+}
+
 /**
  * qcom_mdt_read_metadata() - read header and metadata from mdt or mbn
  * @fw:		firmware of mdt header or mbn
@@ -196,6 +214,20 @@ void *qcom_mdt_read_metadata(const struct firmware *fw, size_t *data_len,
 
 	ehdr_size = phdrs[0].p_filesz;
 	hash_size = phdrs[hash_segment].p_filesz;
+
+	/*
+	 * Re-signed images (Samsung APQ8064 WCNSS) pack a longer hash segment
+	 * after the ELF header than the program header says, while the split
+	 * .bXX file keeps the old, shorter one that TrustZone rejects.  The
+	 * downstream loader hands the whole .mdt to TrustZone: do the same.
+	 */
+	if (fw->size > ehdr_size + hash_size &&
+	    phdrs[hash_segment].p_offset + hash_size > fw->size &&
+	    mdt_hash_packed_longer(fw, ehdr_size, &phdrs[hash_segment])) {
+		dev_info(dev, "%s: using the %zu-byte hash segment packed in the mdt\n",
+			 fw_name, fw->size - ehdr_size);
+		hash_size = fw->size - ehdr_size;
+	}
 
 	data = kmalloc(ehdr_size + hash_size, GFP_KERNEL);
 	if (!data)
