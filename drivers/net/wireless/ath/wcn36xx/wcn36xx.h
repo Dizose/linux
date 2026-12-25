@@ -219,7 +219,11 @@ struct wcn36xx {
 	u8			fw_minor;
 	u8			fw_major;
 	u32			fw_feat_caps[WCN36XX_HAL_CAPS_SIZE];
+	/* The chip may sleep: no DXE registers, frames are announced by SMSM */
 	bool			chip_bmps;
+	bool			chip_imps;
+	/* Last state of the TX_ENABLE bit, protected by dxe_lock */
+	bool			tx_enable;
 	bool			is_pronto;
 	bool			is_pronto_v3;
 

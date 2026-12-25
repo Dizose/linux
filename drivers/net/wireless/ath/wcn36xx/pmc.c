@@ -26,11 +26,11 @@ int wcn36xx_pmc_enter_bmps_state(struct wcn36xx *wcn,
 	int ret = 0;
 	struct wcn36xx_vif *vif_priv = wcn36xx_vif_to_priv(vif);
 	/* TODO: Make sure the TX chain clean */
+	wcn36xx_dxe_sleep(wcn, &wcn->chip_bmps);
 	ret = wcn36xx_smd_enter_bmps(wcn, vif);
 	if (!ret) {
 		wcn36xx_dbg(WCN36XX_DBG_PMC, "Entered BMPS\n");
 		vif_priv->pw_state = WCN36XX_BMPS;
-		WRITE_ONCE(wcn->chip_bmps, true);
 		vif_priv->bmps_fail_ct = 0;
 		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
 	} else {
@@ -40,6 +40,7 @@ int wcn36xx_pmc_enter_bmps_state(struct wcn36xx *wcn,
 		 * received just after auth complete
 		 */
 		wcn36xx_err("Can not enter BMPS!\n");
+		wcn36xx_dxe_wake(wcn, &wcn->chip_bmps);
 
 		if (vif_priv->bmps_fail_ct++ == WCN36XX_BMPS_FAIL_THREHOLD) {
 			ieee80211_connection_loss(vif);
@@ -65,9 +66,47 @@ int wcn36xx_pmc_exit_bmps_state(struct wcn36xx *wcn,
 	if (ret)
 		return ret;
 
-	WRITE_ONCE(wcn->chip_bmps, false);
+	wcn36xx_dxe_wake(wcn, &wcn->chip_bmps);
 	vif_priv->pw_state = WCN36XX_FULL_POWER;
 	vif->driver_flags &= ~IEEE80211_VIF_BEACON_FILTER;
+	return 0;
+}
+
+int wcn36xx_pmc_enter_imps_state(struct wcn36xx *wcn)
+{
+	int ret;
+
+	if (wcn->chip_imps)
+		return 0;
+
+	/* The interrupt handlers use registers, they have to wait. */
+	disable_irq(wcn->tx_irq);
+	disable_irq(wcn->rx_irq);
+	wcn36xx_dxe_sleep(wcn, &wcn->chip_imps);
+
+	ret = wcn36xx_smd_enter_imps(wcn);
+	if (ret) {
+		wcn36xx_dxe_wake(wcn, &wcn->chip_imps);
+		enable_irq(wcn->rx_irq);
+		enable_irq(wcn->tx_irq);
+	}
+	return ret;
+}
+
+int wcn36xx_pmc_exit_imps_state(struct wcn36xx *wcn)
+{
+	int ret;
+
+	if (!wcn->chip_imps)
+		return 0;
+
+	ret = wcn36xx_smd_exit_imps(wcn);
+	if (ret)
+		return ret;
+
+	wcn36xx_dxe_wake(wcn, &wcn->chip_imps);
+	enable_irq(wcn->rx_irq);
+	enable_irq(wcn->tx_irq);
 	return 0;
 }
 

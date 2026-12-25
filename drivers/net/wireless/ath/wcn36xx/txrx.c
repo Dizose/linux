@@ -682,6 +682,7 @@ int wcn36xx_start_tx(struct wcn36xx *wcn,
 
 		/* Request ack indication from the firmware */
 		bd.tx_comp = 1;
+		mod_timer(&wcn->tx_ack_timer, jiffies + HZ / 10);
 	}
 
 	/* Data frames served first*/
@@ -697,6 +698,7 @@ int wcn36xx_start_tx(struct wcn36xx *wcn,
 	ret = wcn36xx_dxe_tx_frame(wcn, &bd, skb, is_low);
 	if (unlikely(ret && ack_ind)) {
 		/* If the skb has not been transmitted, resume TX queue */
+		timer_delete(&wcn->tx_ack_timer);
 		ieee80211_wake_queues(wcn->hw);
 	}
 

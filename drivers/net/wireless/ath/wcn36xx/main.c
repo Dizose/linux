@@ -294,6 +294,8 @@ static void wcn36xx_stop(struct ieee80211_hw *hw, bool suspend)
 	mutex_unlock(&wcn->scan_lock);
 
 	wcn36xx_debugfs_exit(wcn);
+	/* Stop the DXE while the chip is known to be awake. */
+	wcn36xx_pmc_exit_imps_state(wcn);
 	wcn36xx_dxe_deinit(wcn);
 	wcn36xx_smd_stop(wcn);
 	wcn36xx_smd_close(wcn);
@@ -413,9 +415,9 @@ static int wcn36xx_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 
 	if (changed & IEEE80211_CONF_CHANGE_IDLE) {
 		if (hw->conf.flags & IEEE80211_CONF_IDLE)
-			wcn36xx_smd_enter_imps(wcn);
+			wcn36xx_pmc_enter_imps_state(wcn);
 		else
-			wcn36xx_smd_exit_imps(wcn);
+			wcn36xx_pmc_exit_imps_state(wcn);
 	}
 
 	mutex_unlock(&wcn->conf_mutex);

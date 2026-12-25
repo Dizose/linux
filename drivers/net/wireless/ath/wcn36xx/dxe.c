@@ -36,8 +36,21 @@ static void wcn36xx_ccu_write_register(struct wcn36xx *wcn, int addr, int data)
 	writel(data, wcn->ccu_base + addr);
 }
 
+/*
+ * The DXE block has no clock while the chip is in idle mode. An access to its
+ * registers would never complete and would stop the CPU for good.
+ */
+static bool wcn36xx_dxe_no_clock(struct wcn36xx *wcn, int addr)
+{
+	return WARN_ONCE(READ_ONCE(wcn->chip_imps),
+			 "DXE register %#x used in idle mode\n", addr);
+}
+
 static void wcn36xx_dxe_write_register(struct wcn36xx *wcn, int addr, int data)
 {
+	if (wcn36xx_dxe_no_clock(wcn, addr))
+		return;
+
 	wcn36xx_dbg(WCN36XX_DBG_DXE,
 		    "wcn36xx_dxe_write_register: addr=%x, data=%x\n",
 		    addr, data);
@@ -47,6 +60,11 @@ static void wcn36xx_dxe_write_register(struct wcn36xx *wcn, int addr, int data)
 
 static void wcn36xx_dxe_read_register(struct wcn36xx *wcn, int addr, int *data)
 {
+	if (wcn36xx_dxe_no_clock(wcn, addr)) {
+		*data = 0;
+		return;
+	}
+
 	*data = readl(wcn->dxe_base + addr);
 
 	wcn36xx_dbg(WCN36XX_DBG_DXE,
@@ -98,6 +116,25 @@ out_fail:
 	return -ENOMEM;
 }
 
+/*
+ * The firmware is only told about a change of the TX_ENABLE bit, so every kick
+ * has to turn it over, as the vendor driver does. If it is written with the
+ * value that it already has, the chip sleeps on and the frame stays in the
+ * ring, with everything that is queued behind it.
+ */
+static void wcn36xx_dxe_kick_smsm(struct wcn36xx *wcn)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wcn->dxe_lock, flags);
+	wcn->tx_enable = !wcn->tx_enable;
+	qcom_smem_state_update_bits(wcn->tx_rings_empty_state,
+				    WCN36XX_SMSM_WLAN_TX_ENABLE,
+				    wcn->tx_enable ?
+				    WCN36XX_SMSM_WLAN_TX_ENABLE : 0);
+	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
+}
+
 int wcn36xx_dxe_alloc_ctl_blks(struct wcn36xx *wcn)
 {
 	int ret;
@@ -142,6 +179,7 @@ int wcn36xx_dxe_alloc_ctl_blks(struct wcn36xx *wcn)
 		goto out_err;
 
 	/* Initialize SMSM state  Clear TX Enable RING EMPTY STATE */
+	wcn->tx_enable = false;
 	ret = qcom_smem_state_update_bits(wcn->tx_enable_state,
 					  WCN36XX_SMSM_WLAN_TX_ENABLE |
 					  WCN36XX_SMSM_WLAN_TX_RINGS_EMPTY,
@@ -341,11 +379,18 @@ static void wcn36xx_dxe_ch_free_skbs(struct wcn36xx *wcn,
 	}
 }
 
+static void reap_tx_dxes(struct wcn36xx *wcn, struct wcn36xx_dxe_ch *ch);
+static bool wcn36xx_dxe_tx_is_empty(struct wcn36xx *wcn);
+
 void wcn36xx_dxe_tx_ack_ind(struct wcn36xx *wcn, u32 status)
 {
 	struct ieee80211_tx_info *info;
 	struct sk_buff *skb;
 	unsigned long flags;
+
+	/* The indication may overtake the interrupt of the TX ring. */
+	reap_tx_dxes(wcn, &wcn->dxe_tx_l_ch);
+	reap_tx_dxes(wcn, &wcn->dxe_tx_h_ch);
 
 	spin_lock_irqsave(&wcn->dxe_lock, flags);
 	skb = wcn->tx_ack_skb;
@@ -386,8 +431,17 @@ static void wcn36xx_dxe_tx_timer(struct timer_list *t)
 	wcn->tx_ack_skb = NULL;
 	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
 
-	if (!skb)
+	if (!skb) {
+		/*
+		 * The chip has not fetched the frame yet, all queues wait for
+		 * it. Two kicks in a row may have looked like none: repeat.
+		 */
+		if (!wcn36xx_dxe_tx_is_empty(wcn)) {
+			wcn36xx_dxe_kick_smsm(wcn);
+			mod_timer(&wcn->tx_ack_timer, jiffies + HZ / 10);
+		}
 		return;
+	}
 
 	info = IEEE80211_SKB_CB(skb);
 	info->flags &= ~IEEE80211_TX_STAT_ACK;
@@ -836,13 +890,11 @@ int wcn36xx_dxe_tx_frame(struct wcn36xx *wcn,
 	desc_bd->ctrl = ch->ctrl_bd;
 
 	/*
-	 * BMPS can gate the datapath for both TX channels. Notify firmware
+	 * Power save can gate the datapath for both TX channels. Notify firmware
 	 * through SMSM instead of writing a register on the sleeping block.
 	 */
-	if (READ_ONCE(wcn->chip_bmps)) {
-		qcom_smem_state_update_bits(wcn->tx_rings_empty_state,
-					    WCN36XX_SMSM_WLAN_TX_ENABLE,
-					    WCN36XX_SMSM_WLAN_TX_ENABLE);
+	if (READ_ONCE(wcn->chip_bmps) || READ_ONCE(wcn->chip_imps)) {
+		wcn36xx_dxe_kick_smsm(wcn);
 	} else {
 		/* indicate End Of Packet and generate interrupt on descriptor
 		 * done.
@@ -904,20 +956,42 @@ int wcn36xx_dxe_tx_flush(struct wcn36xx *wcn)
 	return -EBUSY;
 }
 
-bool wcn36xx_dxe_tx_is_empty(struct wcn36xx *wcn)
+static bool wcn36xx_dxe_tx_is_empty(struct wcn36xx *wcn)
 {
 	return _wcn36xx_dxe_tx_channel_is_empty(&wcn->dxe_tx_l_ch) &&
 		_wcn36xx_dxe_tx_channel_is_empty(&wcn->dxe_tx_h_ch);
 }
 
 /*
- * Purge all frames pending in the TX rings, completing them to mac80211 as
- * if they had been transmitted.  Used to reset the TX state when the
- * firmware stops completing TX operations (stuck TX).
- *
- * Called with mac80211 queues stopped, DXE reset, IRQs freed and the
- * TX acknowledgement timer synchronously deleted.
+ * Called before the chip is asked to sleep, with its state flag to set. From
+ * now on no DXE registers are used.
  */
+void wcn36xx_dxe_sleep(struct wcn36xx *wcn, bool *state)
+{
+	WRITE_ONCE(*state, true);
+
+	/* A frame that is just being queued may still use a register. */
+	spin_lock_irq(&wcn->dxe_tx_l_ch.lock);
+	spin_unlock_irq(&wcn->dxe_tx_l_ch.lock);
+	spin_lock_irq(&wcn->dxe_tx_h_ch.lock);
+	spin_unlock_irq(&wcn->dxe_tx_h_ch.lock);
+}
+
+/* Called when the chip is awake again, or has refused to sleep. */
+void wcn36xx_dxe_wake(struct wcn36xx *wcn, bool *state)
+{
+	WRITE_ONCE(*state, false);
+
+	/* Start what the chip has not fetched meanwhile. */
+	if (!_wcn36xx_dxe_tx_channel_is_empty(&wcn->dxe_tx_l_ch))
+		wcn36xx_dxe_write_register(wcn, wcn->dxe_tx_l_ch.reg_ctrl,
+					   wcn->dxe_tx_l_ch.def_ctrl);
+	if (!_wcn36xx_dxe_tx_channel_is_empty(&wcn->dxe_tx_h_ch))
+		wcn36xx_dxe_write_register(wcn, wcn->dxe_tx_h_ch.reg_ctrl,
+					   wcn->dxe_tx_h_ch.def_ctrl);
+}
+
+/* Complete all frames that are left in the TX rings, the DXE is stopped. */
 static void wcn36xx_dxe_tx_purge(struct wcn36xx *wcn)
 {
 	struct wcn36xx_dxe_ch *chs[2];
@@ -977,14 +1051,9 @@ int wcn36xx_dxe_init(struct wcn36xx *wcn)
 {
 	int reg_data = 0, ret;
 
-	/* Wake the datapath through SMSM before accessing its registers. */
-	ret = qcom_smem_state_update_bits(wcn->tx_rings_empty_state,
-					  WCN36XX_SMSM_WLAN_TX_ENABLE,
-					  WCN36XX_SMSM_WLAN_TX_ENABLE);
-	if (ret) {
-		wcn36xx_err("Failed to request DXE wake: %d\n", ret);
-		return ret;
-	}
+	/* The chip is awake after its start. */
+	wcn->chip_bmps = false;
+	wcn->chip_imps = false;
 
 	reg_data = WCN36XX_DXE_REG_RESET;
 	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_REG_CSR_RESET, reg_data);
