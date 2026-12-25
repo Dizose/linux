@@ -16,8 +16,10 @@
 struct syscon_reboot_mode {
 	struct regmap *map;
 	struct reboot_mode_driver reboot;
+	struct notifier_block orderly;
 	u32 offset;
 	u32 mask;
+	u32 normal;
 };
 
 static int syscon_reboot_mode_write(struct reboot_mode_driver *reboot,
@@ -34,6 +36,22 @@ static int syscon_reboot_mode_write(struct reboot_mode_driver *reboot,
 		dev_err(reboot->dev, "update reboot mode bits failed\n");
 
 	return ret;
+}
+
+/*
+ * The reboot notifier of the core only writes the modes it knows and leaves
+ * the register alone for any other command, such as Android's "shell" or
+ * "userrequested". Runs before it.
+ */
+static int syscon_reboot_mode_orderly(struct notifier_block *nb,
+				      unsigned long action, void *cmd)
+{
+	struct syscon_reboot_mode *syscon_rbm;
+
+	syscon_rbm = container_of(nb, struct syscon_reboot_mode, orderly);
+	syscon_reboot_mode_write(&syscon_rbm->reboot, syscon_rbm->normal);
+
+	return NOTIFY_DONE;
 }
 
 static int syscon_reboot_mode_probe(struct platform_device *pdev)
@@ -68,7 +86,7 @@ static int syscon_reboot_mode_probe(struct platform_device *pdev)
 	/*
 	 * Downstream (jflte): arm a mode for resets the kernel does not see
 	 * coming (panic, watchdog bite, the PMIC reset of a long key press).
-	 * An orderly reboot overwrites it through the reboot notifier.
+	 * An orderly reboot goes back to the normal mode first.
 	 */
 	{
 		const char *mode;
@@ -76,7 +94,16 @@ static int syscon_reboot_mode_probe(struct platform_device *pdev)
 		u32 magic;
 
 		if (!of_property_read_string(pdev->dev.of_node,
-					     "unclean-reset-mode", &mode)) {
+					     "unclean-reset-mode", &mode) &&
+		    !of_property_read_u32(pdev->dev.of_node, "mode-normal",
+					  &syscon_rbm->normal)) {
+			syscon_rbm->orderly.notifier_call = syscon_reboot_mode_orderly;
+			syscon_rbm->orderly.priority = 1;
+			ret = devm_register_reboot_notifier(&pdev->dev,
+							    &syscon_rbm->orderly);
+			if (ret)
+				return ret;
+
 			snprintf(prop, sizeof(prop), "mode-%s", mode);
 			if (!of_property_read_u32(pdev->dev.of_node, prop, &magic)) {
 				syscon_reboot_mode_write(&syscon_rbm->reboot, magic);
