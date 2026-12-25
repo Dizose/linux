@@ -186,6 +186,19 @@ static const struct linear_range ncp_ranges[] = {
 	REGULATOR_LINEAR_RANGE(1500000,   0,  31, 50000),
 };
 
+static int rpm_reg_set(struct qcom_rpm_reg *vreg,
+		       const struct request_member *req,
+		       const int value)
+{
+	if (req->mask == 0 || (value << req->shift) & ~req->mask)
+		return -EINVAL;
+
+	vreg->val[req->word] &= ~req->mask;
+	vreg->val[req->word] |= value << req->shift;
+
+	return 0;
+}
+
 static int rpm_reg_write(struct qcom_rpm_reg *vreg,
 			 const struct request_member *req,
 			 const int value)
@@ -389,7 +402,12 @@ static int rpm_reg_set_load(struct regulator_dev *rdev, int load_uA)
 {
 	struct qcom_rpm_reg *vreg = rdev_get_drvdata(rdev);
 	const struct rpm_reg_parts *parts = vreg->parts;
-	const struct request_member *req = &parts->ia;
+	/*
+	 * The RPM adds up the peak currents all processors ask for, and puts a
+	 * supply in high power mode when the sum needs it.  The vendor kernels
+	 * leave the average current of an 8960 type request at zero.
+	 */
+	const struct request_member *req = &parts->ip;
 	int load_mA = load_uA / 1000;
 	int max_mA = req->mask >> req->shift;
 	int ret;
@@ -400,8 +418,15 @@ static int rpm_reg_set_load(struct regulator_dev *rdev, int load_uA)
 	if (load_mA > max_mA)
 		load_mA = max_mA;
 
+	/*
+	 * Until it is enabled here the request holds no voltage, and sending
+	 * it would switch off a supply the boot loader left on.
+	 */
 	mutex_lock(&vreg->lock);
-	ret = rpm_reg_write(vreg, req, load_mA);
+	if (vreg->is_enabled)
+		ret = rpm_reg_write(vreg, req, load_mA);
+	else
+		ret = rpm_reg_set(vreg, req, load_mA);
 	mutex_unlock(&vreg->lock);
 
 	return ret;
@@ -626,19 +651,6 @@ static const struct qcom_rpm_reg smb208_smps = {
 	.supports_force_mode_auto = false,
 	.supports_force_mode_bypass = false,
 };
-
-static int rpm_reg_set(struct qcom_rpm_reg *vreg,
-		       const struct request_member *req,
-		       const int value)
-{
-	if (req->mask == 0 || (value << req->shift) & ~req->mask)
-		return -EINVAL;
-
-	vreg->val[req->word] &= ~req->mask;
-	vreg->val[req->word] |= value << req->shift;
-
-	return 0;
-}
 
 static int rpm_reg_of_parse_freq(struct device *dev,
 				 struct device_node *node,
