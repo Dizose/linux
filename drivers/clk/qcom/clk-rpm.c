@@ -81,6 +81,24 @@ static const struct clk_parent_data gcc_cxo[] = {
 		},							      \
 	}
 
+/*
+ * The crystals.  The RPM stops one when no processor votes for it, and nothing
+ * else here tells it that the application processor runs from them, so these
+ * are voted on for good (the vendor kernel does the same for the PXO).
+ */
+#define DEFINE_CLK_RPM_XO(_name, r_id, r)				      \
+	static struct clk_rpm clk_rpm_##_name##_clk = {			      \
+		.rpm_clk_id = (r_id),					      \
+		.rate = (r),						      \
+		.hw.init = &(struct clk_init_data){			      \
+			.ops = &clk_rpm_fixed_ops,			      \
+			.name = #_name "_clk",				      \
+			.parent_data = gcc_##_name,			      \
+			.num_parents = ARRAY_SIZE(gcc_##_name),		      \
+			.flags = CLK_IS_CRITICAL,			      \
+		},							      \
+	}
+
 #define to_clk_rpm(_hw) container_of(_hw, struct clk_rpm, hw)
 
 struct rpm_cc;
@@ -123,6 +141,11 @@ static int clk_rpm_handoff(struct clk_rpm *r)
 	 */
 	if (r->rpm_clk_id == QCOM_RPM_PLL_4 ||
 		r->rpm_clk_id == QCOM_RPM_CXO_BUFFERS)
+		return 0;
+
+	/* On/off votes, cast when the critical clocks are registered */
+	if (r->rpm_clk_id == QCOM_RPM_PXO_CLK ||
+	    r->rpm_clk_id == QCOM_RPM_CXO_CLK)
 		return 0;
 
 	ret = qcom_rpm_write(r->rpm, QCOM_RPM_ACTIVE_STATE,
@@ -411,6 +434,9 @@ DEFINE_CLK_RPM(nss_fabric_1, QCOM_RPM_NSS_FABRIC_1_CLK);
 
 DEFINE_CLK_RPM_FIXED(pll4, QCOM_RPM_PLL_4, 540672000);
 
+DEFINE_CLK_RPM_XO(pxo, QCOM_RPM_PXO_CLK, 27000000);
+DEFINE_CLK_RPM_XO(cxo, QCOM_RPM_CXO_CLK, 19200000);
+
 DEFINE_CLK_RPM_XO_BUFFER(xo_d0, 0);
 DEFINE_CLK_RPM_XO_BUFFER(xo_d1, 8);
 DEFINE_CLK_RPM_XO_BUFFER(xo_a0, 16);
@@ -445,6 +471,8 @@ static const struct rpm_clk_desc rpm_clk_msm8660 = {
 };
 
 static struct clk_rpm *apq8064_clks[] = {
+	[RPM_PXO_CLK] = &clk_rpm_pxo_clk,
+	[RPM_CXO_CLK] = &clk_rpm_cxo_clk,
 	[RPM_APPS_FABRIC_CLK] = &clk_rpm_afab_clk,
 	[RPM_APPS_FABRIC_A_CLK] = &clk_rpm_afab_a_clk,
 	[RPM_CFPB_CLK] = &clk_rpm_cfpb_clk,
