@@ -45,6 +45,11 @@ properties:
 
   vio-supply: true
 
+  vgesture-supply:
+    description: |
+      1.8 V of the gesture and proximity sensor, which sits on the MCU's
+      own sensor bus.
+
   samsung,accel-position:
     $ref: /schemas/types.yaml#/definitions/uint32
     maximum: 7
@@ -86,6 +91,7 @@ examples:
             reset-gpios = <&pm8921_gpio 27 GPIO_ACTIVE_LOW>;
             vdd-supply = <&pm8921_l9>;
             vio-supply = <&pm8921_lvs4>;
+            vgesture-supply = <&pm8917_l36>;
             samsung,accel-position = <3>;
             samsung,mag-position = <5>;
         };

@@ -1101,6 +1101,7 @@
 		reset-gpios = <&pm8921_gpio 27 GPIO_ACTIVE_LOW>;
 		vdd-supply = <&pm8921_l9>;
 		vio-supply = <&pm8921_lvs4>;
+		vgesture-supply = <&pm8917_l36>;
 
 		/*
 		 * Mounting codes from ssp_get_positions() downstream, which

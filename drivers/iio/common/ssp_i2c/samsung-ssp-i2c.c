@@ -45,6 +45,7 @@
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
@@ -57,6 +58,7 @@
 #define SSP_MSG_WHOAMI			0x0f
 #define SSP_MSG_FIRMWARE_REV		0xf0
 #define SSP_MSG_SENSOR_FORMATION	0xf1
+#define SSP_MSG_PROX_THRESHOLDS		0xf2
 #define SSP_MSG_SENSOR_SCANNING		0xf4
 #define SSP_MSG_INST_SENSOR_ADD		0xa1
 #define SSP_MSG_INST_SENSOR_REMOVE	0xa2
@@ -83,6 +85,13 @@
 #define SSP_WAIT_STEPS			200	/* 1 s, as downstream */
 #define SSP_RESET_SETTLE_MS		3000
 #define SSP_ONESHOT_TIMEOUT_MS		1000
+
+/* Reflected light at which something is near, and far again, as downstream */
+#define SSP_PROX_NEAR			60
+#define SSP_PROX_FAR			45
+
+/* Time for userspace to take over a proximity report that woke the system */
+#define SSP_PROX_AWAKE_MS		500
 
 enum ssp_sensor_type {
 	SSP_ACCEL = 0,
@@ -155,6 +164,7 @@ struct ssp_sensor {
 	struct iio_dev *indio_dev;
 	unsigned int rate;		/* index in ssp_rates */
 	struct completion sample_done;
+	bool streaming;			/* the buffer takes samples */
 	s32 last[SSP_MAX_CHANNELS];
 	struct {
 		s32 val[SSP_MAX_CHANNELS];
@@ -169,11 +179,21 @@ struct ssp_hub {
 	struct gpio_desc *mcu_int2;
 	struct gpio_desc *ap_int;
 	struct gpio_desc *reset;
-	struct regulator_bulk_data supplies[2];
+	struct regulator_bulk_data supplies[3];
+	struct work_struct start_work;
+	bool powered;
+	bool running;			/* irq requested, sensors registered */
+	bool irq_wake;			/* irq wakes the system from this suspend */
 	int irq;
 
-	/* Serializes everything that talks to the MCU. */
+	/* Serializes the commands to the MCU. */
 	struct mutex lock;
+	/*
+	 * Held during a transfer and while samples are handed out, but never
+	 * while waiting for the MCU: it takes no command before the interrupt
+	 * thread has read what it has to report.
+	 */
+	struct mutex io_lock;
 	u16 present;			/* sensors the MCU found */
 	u16 enabled;
 	u8 accel_position;
@@ -206,7 +226,7 @@ static int ssp_wakeup(struct ssp_hub *hub)
 
 	ret = ssp_wait_gpio_high(hub, hub->mcu_int1);
 	if (ret)
-		dev_dbg(hub->dev, "MCU stays busy\n");
+		dev_warn(hub->dev, "MCU stays busy\n");
 
 	gpiod_set_value_cansleep(hub->ap_int, 0);
 	udelay(20);
@@ -220,8 +240,8 @@ static int ssp_wakeup(struct ssp_hub *hub)
 	return 0;
 }
 
-static int ssp_xfer(struct ssp_hub *hub, const void *tx, u16 tx_len,
-		    void *rx, u16 rx_len, int retries)
+static int ssp_xfer_locked(struct ssp_hub *hub, const void *tx, u16 tx_len,
+			   void *rx, u16 rx_len)
 {
 	struct i2c_msg msgs[] = {
 		{
@@ -238,15 +258,31 @@ static int ssp_xfer(struct ssp_hub *hub, const void *tx, u16 tx_len,
 	};
 	int ret;
 
+	lockdep_assert_held(&hub->io_lock);
+
+	ret = i2c_transfer(hub->client->adapter, msgs, ARRAY_SIZE(msgs));
+	if (ret == ARRAY_SIZE(msgs))
+		return 0;
+
+	return ret < 0 ? ret : -EIO;
+}
+
+static int ssp_xfer(struct ssp_hub *hub, const void *tx, u16 tx_len,
+		    void *rx, u16 rx_len, int retries)
+{
+	int ret;
+
 	do {
-		ret = i2c_transfer(hub->client->adapter, msgs, ARRAY_SIZE(msgs));
-		if (ret == ARRAY_SIZE(msgs))
+		mutex_lock(&hub->io_lock);
+		ret = ssp_xfer_locked(hub, tx, tx_len, rx, rx_len);
+		mutex_unlock(&hub->io_lock);
+		if (!ret)
 			return 0;
 		if (retries)
 			msleep(10);
 	} while (retries--);
 
-	return ret < 0 ? ret : -EIO;
+	return ret;
 }
 
 /* Send a command that the MCU answers with a single ACK byte. */
@@ -320,6 +356,7 @@ static void ssp_report(struct ssp_hub *hub, enum ssp_sensor_type type,
 		/* p[0]: near flag, p[1]: raw reading. */
 		v[0] = p[1];
 		v[1] = p[0];
+		pm_wakeup_event(hub->dev, SSP_PROX_AWAKE_MS);
 		break;
 	case SSP_TEMP_HUMIDITY:
 		v[0] = (s16)get_unaligned_be16(p);
@@ -332,7 +369,7 @@ static void ssp_report(struct ssp_hub *hub, enum ssp_sensor_type type,
 	memcpy(s->last, v, sizeof(v));
 	complete(&s->sample_done);
 
-	if (iio_buffer_enabled(s->indio_dev)) {
+	if (s->streaming) {
 		memcpy(s->scan.val, v, sizeof(v));
 		iio_push_to_buffers_with_ts(s->indio_dev, &s->scan,
 					    sizeof(s->scan), ts);
@@ -398,9 +435,9 @@ static irqreturn_t ssp_irq_thread(int irq, void *dev_id)
 	u8 *frame;
 	int ret;
 
-	mutex_lock(&hub->lock);
+	mutex_lock(&hub->io_lock);
 
-	ret = ssp_xfer(hub, &cmd, 1, hdr, sizeof(hdr), 0);
+	ret = ssp_xfer_locked(hub, &cmd, 1, hdr, sizeof(hdr));
 	if (ret) {
 		dev_dbg(hub->dev, "SSD failed: %d\n", ret);
 		goto out;
@@ -414,7 +451,7 @@ static irqreturn_t ssp_irq_thread(int irq, void *dev_id)
 		if (!frame)
 			break;
 		cmd = SSP_MSG_SRM;
-		ret = ssp_xfer(hub, &cmd, 1, frame, hdr[1], 0);
+		ret = ssp_xfer_locked(hub, &cmd, 1, frame, hdr[1]);
 		if (!ret)
 			ssp_parse_frame(hub, frame, hdr[1], ts);
 		kfree(frame);
@@ -431,13 +468,29 @@ static irqreturn_t ssp_irq_thread(int irq, void *dev_id)
 	}
 
 out:
-	mutex_unlock(&hub->lock);
+	mutex_unlock(&hub->io_lock);
 	return IRQ_HANDLED;
 }
 
 /* ------------------------------------------------------------------ */
 /* Sensor control                                                     */
 /* ------------------------------------------------------------------ */
+
+/* The MCU has no thresholds of its own and stays silent without them. */
+static void ssp_prox_setup(struct ssp_sensor *s)
+{
+	static const u8 cmd[] = {
+		SSP_MSG_PROX_THRESHOLDS, SSP_PROX_NEAR, SSP_PROX_FAR,
+	};
+
+	/* Nothing near until the MCU says so. */
+	mutex_lock(&s->hub->io_lock);
+	memset(s->last, 0, sizeof(s->last));
+	mutex_unlock(&s->hub->io_lock);
+
+	if (ssp_cmd_ack(s->hub, cmd, sizeof(cmd)))
+		dev_warn(s->hub->dev, "proximity thresholds not accepted\n");
+}
 
 static int ssp_sensor_set_enabled(struct ssp_sensor *s, bool on)
 {
@@ -450,8 +503,11 @@ static int ssp_sensor_set_enabled(struct ssp_sensor *s, bool on)
 		reinit_completion(&s->sample_done);
 		ret = ssp_instruction(hub, SSP_MSG_INST_SENSOR_ADD, s->type,
 				      s->rate);
-		if (!ret)
+		if (!ret) {
 			hub->enabled |= bit;
+			if (s->type == SSP_PROX)
+				ssp_prox_setup(s);
+		}
 	} else if (!on && (hub->enabled & bit)) {
 		ret = ssp_instruction(hub, SSP_MSG_INST_SENSOR_REMOVE, s->type,
 				      s->rate);
@@ -518,17 +574,16 @@ static const struct iio_chan_spec ssp_gyro_channels[] = {
 	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
-/* The scale of the magnetometer data is not known yet. */
 static const struct iio_chan_spec ssp_magn_channels[] = {
-	SSP_CHAN(IIO_MAGN, IIO_MOD_X, 0, 0),
-	SSP_CHAN(IIO_MAGN, IIO_MOD_Y, 1, 0),
-	SSP_CHAN(IIO_MAGN, IIO_MOD_Z, 2, 0),
+	SSP_CHAN(IIO_MAGN, IIO_MOD_X, 0, SSP_SCALE),
+	SSP_CHAN(IIO_MAGN, IIO_MOD_Y, 1, SSP_SCALE),
+	SSP_CHAN(IIO_MAGN, IIO_MOD_Z, 2, SSP_SCALE),
 	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static const struct iio_chan_spec ssp_pressure_channels[] = {
 	SSP_CHAN(IIO_PRESSURE, 0, 0, SSP_SCALE),
-	SSP_CHAN(IIO_TEMP, 0, 1, 0),
+	SSP_CHAN(IIO_TEMP, 0, 1, SSP_SCALE),
 	IIO_CHAN_SOFT_TIMESTAMP(2),
 };
 
@@ -540,14 +595,31 @@ static const struct iio_chan_spec ssp_light_channels[] = {
 	IIO_CHAN_SOFT_TIMESTAMP(4),
 };
 
+/*
+ * The MCU compares the reading with the thresholds itself and reports only
+ * when the outcome changes: 1 = something is near.
+ */
+#define SSP_PROX_CHAN(_idx) {					\
+	.type = IIO_PROXIMITY,					\
+	.indexed = 1,						\
+	.channel = (_idx),					\
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
+	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
+	.info_mask_shared_by_all_available =			\
+		BIT(IIO_CHAN_INFO_SAMP_FREQ),			\
+	.scan_index = (_idx),					\
+	.scan_type = SSP_SCAN_TYPE,				\
+}
+
 static const struct iio_chan_spec ssp_prox_channels[] = {
-	SSP_CHAN(IIO_PROXIMITY, 0, 0, 0),
-	IIO_CHAN_SOFT_TIMESTAMP(1),
+	SSP_PROX_CHAN(0),	/* reading */
+	SSP_PROX_CHAN(1),	/* near */
+	IIO_CHAN_SOFT_TIMESTAMP(2),
 };
 
 static const struct iio_chan_spec ssp_humidity_channels[] = {
-	SSP_CHAN(IIO_TEMP, 0, 0, 0),
-	SSP_CHAN(IIO_HUMIDITYRELATIVE, 0, 1, 0),
+	SSP_CHAN(IIO_TEMP, 0, 0, SSP_SCALE),
+	SSP_CHAN(IIO_HUMIDITYRELATIVE, 0, 1, SSP_SCALE),
 	IIO_CHAN_SOFT_TIMESTAMP(2),
 };
 
@@ -600,7 +672,8 @@ static int ssp_read_oneshot(struct ssp_sensor *s, int idx, int *val)
 
 	if (left < 0)
 		return left;
-	if (!left)
+	/* No report from the proximity sensor means no change. */
+	if (!left && s->type != SSP_PROX)
 		return -ETIMEDOUT;
 
 	*val = s->last[idx];
@@ -632,17 +705,24 @@ static int ssp_read_raw(struct iio_dev *indio_dev,
 		case IIO_ANGL_VEL:
 			/*
 			 * The firmware runs the gyroscope at +-500 dps
-			 * (GYROSCOPE_DPS500 downstream): 65.5 LSB per dps
-			 * on the MPU6500.
+			 * (GYROSCOPE_DPS500 downstream), and the stock
+			 * userspace counts 17.5 mdps per LSB for it.
 			 */
 			*val = 0;
-			*val2 = 266462;		/* (pi / 180) / 65.5 rad/s */
+			*val2 = 305433;		/* 0.0175 * pi / 180 rad/s */
 			return IIO_VAL_INT_PLUS_NANO;
+		case IIO_MAGN:
+			*val = 0;
+			*val2 = 1000;		/* 0.1 uT in Gauss */
+			return IIO_VAL_INT_PLUS_MICRO;
 		case IIO_PRESSURE:
-			/* Guess: 1/4096 hPa per LSB, as BMP18x drivers do. */
-			*val = 1;
-			*val2 = 40960;		/* kPa */
-			return IIO_VAL_FRACTIONAL;
+			*val = 0;
+			*val2 = 1000;		/* 1 Pa in kPa */
+			return IIO_VAL_INT_PLUS_MICRO;
+		case IIO_TEMP:
+		case IIO_HUMIDITYRELATIVE:
+			*val = 10;		/* 0.01 degC, 0.01 % */
+			return IIO_VAL_INT;
 		default:
 			return -EINVAL;
 		}
@@ -695,9 +775,32 @@ static const struct iio_info ssp_iio_info = {
 	.write_raw = ssp_write_raw,
 };
 
+static void ssp_set_streaming(struct ssp_sensor *s, bool on)
+{
+	mutex_lock(&s->hub->io_lock);
+	s->streaming = on;
+	mutex_unlock(&s->hub->io_lock);
+}
+
 static int ssp_buffer_preenable(struct iio_dev *indio_dev)
 {
-	return ssp_sensor_set_enabled(iio_priv(indio_dev), true);
+	struct ssp_sensor *s = iio_priv(indio_dev);
+	int ret;
+
+	/* Before the command: the proximity sensor may report only once. */
+	ssp_set_streaming(s, true);
+	ret = ssp_sensor_set_enabled(s, true);
+	if (ret)
+		ssp_set_streaming(s, false);
+
+	return ret;
+}
+
+static int ssp_buffer_predisable(struct iio_dev *indio_dev)
+{
+	/* The core takes the buffer away next. */
+	ssp_set_streaming(iio_priv(indio_dev), false);
+	return 0;
 }
 
 static int ssp_buffer_postdisable(struct iio_dev *indio_dev)
@@ -707,6 +810,7 @@ static int ssp_buffer_postdisable(struct iio_dev *indio_dev)
 
 static const struct iio_buffer_setup_ops ssp_buffer_ops = {
 	.preenable = ssp_buffer_preenable,
+	.predisable = ssp_buffer_predisable,
 	.postdisable = ssp_buffer_postdisable,
 };
 
@@ -833,73 +937,47 @@ static void ssp_power_off(void *data)
 {
 	struct ssp_hub *hub = data;
 
+	if (!hub->powered)
+		return;
+
 	gpiod_set_value_cansleep(hub->reset, 1);
 	regulator_bulk_disable(ARRAY_SIZE(hub->supplies), hub->supplies);
+	hub->powered = false;
 }
 
-static int ssp_probe(struct i2c_client *client)
+/*
+ * The MCU looks for its sensors once, when it comes out of reset. So hold it in
+ * reset until all supplies are up, as downstream does.
+ */
+static int ssp_power_on(struct ssp_hub *hub)
 {
-	struct device *dev = &client->dev;
-	struct ssp_hub *hub;
-	u32 rev = 0, val;
-	unsigned int i;
 	int ret;
 
-	hub = devm_kzalloc(dev, sizeof(*hub), GFP_KERNEL);
-	if (!hub)
-		return -ENOMEM;
-
-	hub->client = client;
-	hub->dev = dev;
-	i2c_set_clientdata(client, hub);
-
-	ret = devm_mutex_init(dev, &hub->lock);
+	gpiod_set_value_cansleep(hub->reset, 1);
+	ret = regulator_bulk_enable(ARRAY_SIZE(hub->supplies), hub->supplies);
 	if (ret)
 		return ret;
 
-	/*
-	 * Mounting codes the firmware wants for the accelerometer and the
-	 * magnetometer. They depend on the board revision downstream.
-	 */
-	if (!device_property_read_u32(dev, "samsung,accel-position", &val))
-		hub->accel_position = val;
-	if (!device_property_read_u32(dev, "samsung,mag-position", &val))
-		hub->mag_position = val;
+	hub->powered = true;
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(hub->reset, 0);
 
-	hub->supplies[0].supply = "vdd";
-	hub->supplies[1].supply = "vio";
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(hub->supplies),
-				      hub->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to get supplies\n");
+	return 0;
+}
 
-	hub->mcu_int1 = devm_gpiod_get(dev, "mcu-int1", GPIOD_IN);
-	if (IS_ERR(hub->mcu_int1))
-		return dev_err_probe(dev, PTR_ERR(hub->mcu_int1),
-				     "failed to get mcu-int1\n");
+static int ssp_start(struct ssp_hub *hub)
+{
+	struct i2c_client *client = hub->client;
+	struct device *dev = hub->dev;
+	unsigned int i;
+	u32 rev = 0;
+	int ret;
 
-	hub->mcu_int2 = devm_gpiod_get(dev, "mcu-int2", GPIOD_IN);
-	if (IS_ERR(hub->mcu_int2))
-		return dev_err_probe(dev, PTR_ERR(hub->mcu_int2),
-				     "failed to get mcu-int2\n");
-
-	hub->ap_int = devm_gpiod_get(dev, "ap-int", GPIOD_OUT_HIGH);
-	if (IS_ERR(hub->ap_int))
-		return dev_err_probe(dev, PTR_ERR(hub->ap_int),
-				     "failed to get ap-int\n");
-
-	hub->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(hub->reset))
-		return dev_err_probe(dev, PTR_ERR(hub->reset),
-				     "failed to get reset\n");
-
-	ret = regulator_bulk_enable(ARRAY_SIZE(hub->supplies), hub->supplies);
+	ret = ssp_power_on(hub);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable supplies\n");
 
-	ret = devm_add_action_or_reset(dev, ssp_power_off, hub);
-	if (ret)
-		return ret;
+	msleep(SSP_RESET_SETTLE_MS);
 
 	/* As downstream: a firmware that does not answer gets a reset. */
 	if (ssp_read_firmware_rev(hub, &rev) || !rev || rev == 0xffffff) {
@@ -944,7 +1022,102 @@ static int ssp_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request irq\n");
 
+	/* The edge of a message that came before this point is lost. */
+	if (!gpiod_get_value_cansleep(hub->mcu_int1))
+		irq_wake_thread(hub->irq, hub);
+
+	hub->running = true;
 	return 0;
+}
+
+static void ssp_start_work(struct work_struct *work)
+{
+	struct ssp_hub *hub = container_of(work, struct ssp_hub, start_work);
+
+	if (ssp_start(hub))
+		ssp_power_off(hub);
+}
+
+static int ssp_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct ssp_hub *hub;
+	u32 val;
+	int ret;
+
+	hub = devm_kzalloc(dev, sizeof(*hub), GFP_KERNEL);
+	if (!hub)
+		return -ENOMEM;
+
+	hub->client = client;
+	hub->dev = dev;
+	i2c_set_clientdata(client, hub);
+
+	ret = devm_mutex_init(dev, &hub->lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &hub->io_lock);
+	if (ret)
+		return ret;
+
+	/*
+	 * Mounting codes the firmware wants for the accelerometer and the
+	 * magnetometer. They depend on the board revision downstream.
+	 */
+	if (!device_property_read_u32(dev, "samsung,accel-position", &val))
+		hub->accel_position = val;
+	if (!device_property_read_u32(dev, "samsung,mag-position", &val))
+		hub->mag_position = val;
+
+	hub->supplies[0].supply = "vdd";
+	hub->supplies[1].supply = "vio";
+	hub->supplies[2].supply = "vgesture";
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(hub->supplies),
+				      hub->supplies);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to get supplies\n");
+
+	hub->mcu_int1 = devm_gpiod_get(dev, "mcu-int1", GPIOD_IN);
+	if (IS_ERR(hub->mcu_int1))
+		return dev_err_probe(dev, PTR_ERR(hub->mcu_int1),
+				     "failed to get mcu-int1\n");
+
+	hub->mcu_int2 = devm_gpiod_get(dev, "mcu-int2", GPIOD_IN);
+	if (IS_ERR(hub->mcu_int2))
+		return dev_err_probe(dev, PTR_ERR(hub->mcu_int2),
+				     "failed to get mcu-int2\n");
+
+	hub->ap_int = devm_gpiod_get(dev, "ap-int", GPIOD_OUT_HIGH);
+	if (IS_ERR(hub->ap_int))
+		return dev_err_probe(dev, PTR_ERR(hub->ap_int),
+				     "failed to get ap-int\n");
+
+	hub->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(hub->reset))
+		return dev_err_probe(dev, PTR_ERR(hub->reset),
+				     "failed to get reset\n");
+
+	ret = devm_add_action_or_reset(dev, ssp_power_off, hub);
+	if (ret)
+		return ret;
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	/* The MCU needs seconds to start: do not hold up the boot for it. */
+	INIT_WORK(&hub->start_work, ssp_start_work);
+	queue_work(system_long_wq, &hub->start_work);
+
+	return 0;
+}
+
+static void ssp_remove(struct i2c_client *client)
+{
+	struct ssp_hub *hub = i2c_get_clientdata(client);
+
+	cancel_work_sync(&hub->start_work);
 }
 
 static int ssp_suspend(struct device *dev)
@@ -953,6 +1126,10 @@ static int ssp_suspend(struct device *dev)
 	u8 cmd = SSP_MSG_STATUS_SUSPEND;
 	int ret;
 
+	flush_work(&hub->start_work);
+	if (!hub->running)
+		return 0;
+
 	mutex_lock(&hub->lock);
 	ret = ssp_cmd_ack(hub, &cmd, 1);
 	mutex_unlock(&hub->lock);
@@ -960,6 +1137,9 @@ static int ssp_suspend(struct device *dev)
 		dev_warn(dev, "suspend notification failed: %d\n", ret);
 
 	disable_irq(hub->irq);
+	/* While the AP sleeps, the MCU reports only what comes near or leaves. */
+	if (hub->enabled & BIT(SSP_PROX))
+		hub->irq_wake = !enable_irq_wake(hub->irq);
 	return 0;
 }
 
@@ -969,6 +1149,12 @@ static int ssp_resume(struct device *dev)
 	u8 cmd = SSP_MSG_STATUS_RESUME;
 	int ret;
 
+	if (!hub->running)
+		return 0;
+
+	if (hub->irq_wake)
+		disable_irq_wake(hub->irq);
+	hub->irq_wake = false;
 	enable_irq(hub->irq);
 
 	mutex_lock(&hub->lock);
@@ -1001,6 +1187,7 @@ static struct i2c_driver ssp_driver = {
 		.pm = pm_sleep_ptr(&ssp_pm_ops),
 	},
 	.probe = ssp_probe,
+	.remove = ssp_remove,
 	.id_table = ssp_id,
 };
 module_i2c_driver(ssp_driver);
