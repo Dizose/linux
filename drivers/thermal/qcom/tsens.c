@@ -699,8 +699,28 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 static irqreturn_t tsens_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
-	struct tsens_irq_data d;
+	struct tsens_irq_data d = {};
 	int i;
+
+	/*
+	 * Before v0.1 there is one set of thresholds and one status register
+	 * for all sensors: it does not tell which sensor it was, so update
+	 * every zone. The status fields of sensors other than 0 do not exist.
+	 * Reading them went to offset 0 of the clock controller, an access
+	 * that the APQ8064 never completes while its WCNSS (Riva) is running:
+	 * the CPU stopped with the regmap lock held and the others followed.
+	 */
+	if (tsens_version(priv) < VER_0_1) {
+		if (!tsens_threshold_violated(priv, 0, &d))
+			return IRQ_HANDLED;
+
+		for (i = 0; i < priv->num_sensors; i++)
+			if (priv->sensor[i].tzd)
+				thermal_zone_device_update(priv->sensor[i].tzd,
+							   THERMAL_EVENT_UNSPECIFIED);
+
+		return IRQ_HANDLED;
+	}
 
 	for (i = 0; i < priv->num_sensors; i++) {
 		const struct tsens_sensor *s = &priv->sensor[i];
@@ -712,15 +732,6 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 			continue;
 
 		thermal_zone_device_update(s->tzd, THERMAL_EVENT_UNSPECIFIED);
-
-		if (tsens_version(priv) < VER_0_1) {
-			/* Constraint: There is only 1 interrupt control register for all
-			 * 11 temperature sensor. So monitoring more than 1 sensor based
-			 * on interrupts will yield inconsistent result. To overcome this
-			 * issue we will monitor only sensor 0 which is the master sensor.
-			 */
-			break;
-		}
 	}
 
 	return IRQ_HANDLED;
@@ -1245,11 +1256,16 @@ static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
 		if (irq == -ENXIO)
 			ret = 0;
 	} else {
-		/* VER_0 interrupt is TRIGGER_RISING, VER_0_1 and up is ONESHOT */
+		/*
+		 * The VER_0 interrupt is edge triggered. Its handler needs a
+		 * thread like that of the later versions: it updates the thermal
+		 * zones, which take mutexes.
+		 */
 		if (tsens_version(priv) == VER_0)
-			ret = devm_request_threaded_irq(&pdev->dev, irq,
-							thread_fn, NULL,
-							IRQF_TRIGGER_RISING,
+			ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
+							thread_fn,
+							IRQF_TRIGGER_RISING |
+							IRQF_ONESHOT,
 							dev_name(&pdev->dev),
 							priv);
 		else
