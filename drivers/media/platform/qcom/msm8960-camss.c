@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -21,6 +22,7 @@
 #include <linux/spinlock.h>
 
 #include <media/v4l2-async.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
@@ -57,6 +59,7 @@
 #define CAMSS_CSID_RESET_POLL_MAX_US			200
 #define CAMSS_RESET_POLL_MIN_US				200
 #define CAMSS_RESET_POLL_MAX_US				400
+#define CAMSS_HALT_TIMEOUT_US				20000
 #define CAMSS_IRQ_MAX_PASSES				4
 #define CAMSS_PHY_SETTLE_MS				20
 
@@ -74,8 +77,9 @@
 #define VFE_XBAR_SRC_RDI0				0xa1
 #define VFE_XBAR_SRC_RDI1				0xc1
 #define VFE_XBAR_SRC_RDI2				0xe1
-/* Pixel pipeline outputs; the CbCr source also selects the chroma order. */
+/* Pixel pipeline outputs; bits 3 and 4 swap the two chroma samples. */
 #define VFE_XBAR_SRC_PIX_Y				0x00
+#define VFE_XBAR_SRC_PIX_CRCB				0x02
 #define VFE_XBAR_SRC_PIX_CBCR				0x1a
 
 /* Seven write masters with identical register blocks. */
@@ -99,10 +103,6 @@
 #define VFE_BUS_CMD_RELOAD_WM(n)			BIT(n)
 /* Status 0 bit set when writer n has finished a frame. */
 #define VFE_WM_DONE_IRQ(n)				BIT(6 + (n))
-#define VFE_WM2_IMAGE_SIZE				0x8c
-#define VFE_WM2_BUFFER_CFG				0x90
-#define VFE_WM3_IMAGE_SIZE				0xa4
-#define VFE_WM3_BUFFER_CFG				0xa8
 #define VFE_WM4_CFG					0xac
 #define VFE_WM4_PING					0xb0
 #define VFE_WM4_PONG					0xb4
@@ -134,11 +134,7 @@
 #define VFE_RDI0_CFG_DEFAULT				0x30000014
 #define VFE_RDI1_CFG_DEFAULT				0x60000044
 #define VFE_WM2_UB_VALUE				0x0168013f
-#define VFE_WM2_IMAGE_SIZE_VALUE			0x00590437
-#define VFE_WM2_BUFFER_CFG_DEFAULT			0x00b44373
 #define VFE_WM3_UB_VALUE				0x02a80077
-#define VFE_WM3_IMAGE_SIZE_VALUE			0x0059021b
-#define VFE_WM3_BUFFER_CFG_DEFAULT			0x00b421b3
 #define VFE_WM4_UB_VALUE				0x0320009f
 /* FIFO space for the pixel pipeline writers: offset, then depth minus one. */
 #define VFE_PIX_Y_UB_VALUE				0x0000013f
@@ -146,9 +142,9 @@
 #define VFE_WM4_IMAGE_SIZE_VALUE			0x00af0004
 #define VFE_WM4_BUFFER_CFG_DEFAULT			0x01600043
 #define VFE_CAMIF_COMMAND_VALUE				0x1
+#define VFE_CAMIF_COMMAND_STOP_NOW			0x2
 #define VFE_AXI_CFG_DEFAULT				0x80000000
 #define VFE_PIXEL_IF_CFG_DEFAULT			0x00070007
-#define VFE_BUS_CMD_VALUE				0x10
 #define VFE_REG_UPDATE_CMD_VALUE			0x0e
 #define VFE_WM4_SLOT_SIZE				0x80000
 #define VFE_WM4_SCRATCH_SIZE				0x100000
@@ -202,6 +198,8 @@
 #define ISPIF_IRQ_STATUS_2_MASK				0x00001249
 
 #define VFE_GLOBAL_RESET				0x004
+/* Every unit, the bus interface included. */
+#define VFE_GLOBAL_RESET_ALL				0x3ff
 #define VFE_CGC_OVERRIDE				0x00c
 #define VFE_IRQ_CMD					0x018
 #define VFE_IRQ_MASK_0					0x01c
@@ -212,6 +210,10 @@
 #define VFE_IRQ_STATUS_1				0x030
 #define VFE_BUS_CMD					0x038
 #define VFE_BUS_PING_PONG_STATUS			0x180
+#define VFE_AXI_CMD					0x1d8
+#define VFE_AXI_CMD_HALT				BIT(0)
+#define VFE_AXI_STATUS					0x1dc
+#define VFE_AXI_STATUS_HALTED				BIT(0)
 #define VFE_CAMIF_COMMAND				0x1e0
 #define VFE_CAMIF_CFG					0x1e4
 /* BIT(6) is "VFE output enable" in the mainline VFE 4.1 driver too. */
@@ -233,6 +235,7 @@
 #define VFE_MODULE_CFG_LINEARIZATION			BIT(0)
 #define VFE_MODULE_CFG_DEMUX				BIT(2)
 #define VFE_MODULE_CFG_DEMOSAIC				BIT(4)
+#define VFE_MODULE_CFG_FOV_CROP				BIT(10)
 #define VFE_MODULE_CFG_COLOR_CORRECTION		BIT(14)
 #define VFE_MODULE_CFG_GAMMA				BIT(15)
 #define VFE_MODULE_CFG_RGB_TO_YCBCR			BIT(18)
@@ -307,11 +310,15 @@
 #define VFE_COLOR_CORRECT_COEF_MASK			0xfff
 
 /*
- * TEMPORARY, DO NOT UPSTREAM: fixed colour settings for one lighting
- * condition. White balance gains of 1.29 for red (low field) and 1.70 for
- * blue (high field), measured on a white surface under indoor light.
+ * White balance: the demux gains of red (low field) and blue (high field),
+ * with 7 fractional bits. The user of the video device measures the picture
+ * and sets them. The defaults make a white surface white under indoor light.
  */
-#define TEMP_FRONT_WB_GAIN_RB				0x00da00a5
+#define VFE_DEMUX_GAIN_VAL(red, blue)			((blue) << 16 | (red))
+#define CAMSS_BALANCE_MIN				0x40
+#define CAMSS_BALANCE_MAX				0x3ff
+#define CAMSS_RED_BALANCE_DEFAULT			0xa5
+#define CAMSS_BLUE_BALANCE_DEFAULT			0xda
 
 /*
  * RGB to YCbCr, with 8 fractional bits:
@@ -330,6 +337,12 @@
 #define VFE_CSC_D_COEF					0x3e0
 #define VFE_CSC_CHROMA_OFFSET				0x3e4
 #define VFE_CSC_PAIR(v)					(((v) & 0xfff) << 16 | ((v) & 0xfff))
+
+/* Field of view crop: the first and the last column, then the lines. */
+#define VFE_FOV_CROP_WIDTH				0x360
+#define VFE_FOV_CROP_HEIGHT				0x364
+#define VFE_FOV_CROP_VAL(first, count)			\
+	((first) << 16 | ((first) + (count) - 1))
 
 #define VFE_CHROMA_SUBSAMPLE_CFG			0x4f8
 #define VFE_CHROMA_SUBSAMPLE_H				BIT(4)
@@ -353,16 +366,12 @@
 #define VFE_PIXEL_IF_CFG				0x6fc
 #define VFE_RDI0_CFG					0x734
 #define VFE_RDI1_CFG					0x7a4
-#define VFE_WM2_CFG					0x07c
-#define VFE_WM2_UB					0x088
-#define VFE_WM3_CFG					0x094
-#define VFE_WM3_UB					0x0a0
 
-#define M10MO_WIDTH					1440
-#define M10MO_HEIGHT					1080
-#define M10MO_Y_SIZE					(M10MO_WIDTH * M10MO_HEIGHT)
-#define M10MO_UV_OFFSET					M10MO_Y_SIZE
-#define M10MO_FRAME_SIZE				(M10MO_Y_SIZE * 3 / 2)
+/*
+ * Lines are padded so that a GPU can import the planes: Adreno 3xx needs a
+ * pitch of 32 pixels, which is 64 bytes for the two-byte chroma plane.
+ */
+#define CAMSS_YUV_STRIDE(width)				ALIGN(width, 64)
 
 #define VFE_COMPOSITE2_DONE				BIT(23)
 
@@ -388,21 +397,24 @@ static struct camss_buffer *to_camss_buffer(struct vb2_v4l2_buffer *vbuf)
 #define FRONT_STRIDE ALIGN(DIV_ROUND_UP(FRONT_WIDTH * 10, 8), 8)
 #define FRONT_FRAME_SIZE (FRONT_STRIDE * FRONT_HEIGHT)
 /*
- * Lines are padded so that a GPU can import the planes: Adreno 3xx needs a
- * pitch of 32 pixels, which is 64 bytes for the two-byte chroma plane.
+ * The sensor sends a margin around the 1080p picture, which the demosaic
+ * needs for its edges. The pixel pipeline cuts it off.
  */
-#define FRONT_NV12_STRIDE ALIGN(FRONT_WIDTH, 64)
-#define FRONT_NV12_UV_OFFSET (FRONT_NV12_STRIDE * FRONT_HEIGHT)
-#define FRONT_NV12_FRAME_SIZE (FRONT_NV12_UV_OFFSET * 3 / 2)
+#define FRONT_YUV_WIDTH 1920
+#define FRONT_YUV_HEIGHT 1080
+#define FRONT_YUV_STRIDE CAMSS_YUV_STRIDE(FRONT_YUV_WIDTH)
+/* Nobody looks at the scratch frame. */
+#define CAMSS_SINK_ATTRS (DMA_ATTR_NO_KERNEL_MAPPING | DMA_ATTR_WRITE_COMBINE)
 /* The writers store the image width in whole 128-bit units. */
 static_assert(IS_ALIGNED(FRONT_WIDTH, 16));
+static_assert(IS_ALIGNED(FRONT_YUV_WIDTH, 16));
 
 /* The writers a capture format uses, and what tells that a frame is complete. */
 struct camss_output {
 	u8 luma_wm;
 	u8 chroma_wm;
-	/* Offset of the chroma plane in the buffer, 0 with a single writer. */
-	u32 chroma_offset;
+	/* The chroma has a writer of its own, for the plane after the luma. */
+	bool semi_planar;
 	/* Status 0 bits; a frame is complete once all of them were seen. */
 	u32 done_irqs;
 	u32 irq_mask0;
@@ -411,7 +423,7 @@ struct camss_output {
 static const struct camss_output camss_rear_nv21 = {
 	.luma_wm = 2,
 	.chroma_wm = 3,
-	.chroma_offset = M10MO_UV_OFFSET,
+	.semi_planar = true,
 	/* Composite of WM2 (Y) and WM3 (VU). */
 	.done_irqs = VFE_COMPOSITE2_DONE,
 	.irq_mask0 = VFE_IRQ_MASK_0_VALUE,
@@ -423,10 +435,10 @@ static const struct camss_output camss_front_raw = {
 	.irq_mask0 = VFE_IRQ_MASK_0_VALUE,
 };
 
-static const struct camss_output camss_front_nv12 = {
+static const struct camss_output camss_front_yuv = {
 	.luma_wm = 0,
 	.chroma_wm = 1,
-	.chroma_offset = FRONT_NV12_UV_OFFSET,
+	.semi_planar = true,
 	.done_irqs = VFE_WM_DONE_IRQ(0) | VFE_WM_DONE_IRQ(1),
 	.irq_mask0 = VFE_WM_DONE_IRQ(0) | VFE_WM_DONE_IRQ(1),
 };
@@ -458,6 +470,11 @@ struct camss {
 	struct media_device mdev;
 	struct media_pad vpad;
 
+	struct v4l2_ctrl_handler ctrls;
+	/* A cluster, for the front camera. */
+	struct v4l2_ctrl *red_balance;
+	struct v4l2_ctrl *blue_balance;
+
 	struct mutex lock;
 	spinlock_t buf_lock;
 	struct reset_control *rsts;
@@ -467,7 +484,8 @@ struct camss {
 	/* Set for the running stream. */
 	const struct camss_output *output;
 	u32 done_irqs_seen;
-	/* The format chosen for the front camera. */
+	/* The format chosen for each camera. */
+	const struct v4l2_pix_format *rear_fmt;
 	const struct v4l2_pix_format *front_fmt;
 	bool clks_on;
 	unsigned int skip_frames;
@@ -475,21 +493,39 @@ struct camss {
 
 	void *wm4_scratch;
 	dma_addr_t wm4_scratch_dma;
+	/* Takes the frames for which no buffer is queued, while streaming. */
 	void *sink;
 	dma_addr_t sink_dma;
+	size_t sink_size;
 };
 
 #define SLOT_PING					0
 #define SLOT_PONG					1
 
-static const struct v4l2_pix_format m10mo_pix_fmt = {
-	.width = M10MO_WIDTH,
-	.height = M10MO_HEIGHT,
-	.pixelformat = V4L2_PIX_FMT_NV21,
-	.field = V4L2_FIELD_NONE,
-	.bytesperline = M10MO_WIDTH,
-	.sizeimage = M10MO_FRAME_SIZE,
-	.colorspace = V4L2_COLORSPACE_SRGB,
+/*
+ * Finished pictures, from the processor of the rear camera or from the VFE:
+ * sRGB gamma, then a BT.601 full range matrix.
+ */
+#define CAMSS_YUV_PIX_FMT(fourcc, w, h) {		\
+	.width = (w),					\
+	.height = (h),					\
+	.pixelformat = (fourcc),			\
+	.field = V4L2_FIELD_NONE,			\
+	.bytesperline = CAMSS_YUV_STRIDE(w),		\
+	.sizeimage = CAMSS_YUV_STRIDE(w) * (h) * 3 / 2,	\
+	.colorspace = V4L2_COLORSPACE_SRGB,		\
+	.ycbcr_enc = V4L2_YCBCR_ENC_601,		\
+	.quantization = V4L2_QUANTIZATION_FULL_RANGE,	\
+	.xfer_func = V4L2_XFER_FUNC_SRGB,		\
+}
+
+/*
+ * The sizes of the rear camera, the smallest one first. The front camera has
+ * only the last one. The writers count the width in units of 16 pixels.
+ */
+static const struct v4l2_pix_format camss_nv21_pix_fmts[] = {
+	CAMSS_YUV_PIX_FMT(V4L2_PIX_FMT_NV21, 1440, 1080),
+	CAMSS_YUV_PIX_FMT(V4L2_PIX_FMT_NV21, FRONT_YUV_WIDTH, FRONT_YUV_HEIGHT),
 };
 
 static const struct v4l2_pix_format front_pix_fmt = {
@@ -504,33 +540,19 @@ static const struct v4l2_pix_format front_pix_fmt = {
 	.xfer_func = V4L2_XFER_FUNC_NONE,
 };
 
-/*
- * Processed by the VFE: sRGB gamma, then a BT.601 full range matrix. White
- * balance and colour correction are temporary fixed values.
- */
-static const struct v4l2_pix_format front_nv12_pix_fmt = {
-	.width = FRONT_WIDTH,
-	.height = FRONT_HEIGHT,
-	.pixelformat = V4L2_PIX_FMT_NV12,
-	.field = V4L2_FIELD_NONE,
-	.bytesperline = FRONT_NV12_STRIDE,
-	.sizeimage = FRONT_NV12_FRAME_SIZE,
-	.colorspace = V4L2_COLORSPACE_SRGB,
-	.ycbcr_enc = V4L2_YCBCR_ENC_601,
-	.quantization = V4L2_QUANTIZATION_FULL_RANGE,
-	.xfer_func = V4L2_XFER_FUNC_SRGB,
-};
+static const struct v4l2_pix_format front_nv12_pix_fmt =
+	CAMSS_YUV_PIX_FMT(V4L2_PIX_FMT_NV12, FRONT_YUV_WIDTH, FRONT_YUV_HEIGHT);
 
 /* The format of the enabled input. */
 static const struct v4l2_pix_format *camss_current_format(struct camss *cam)
 {
-	return cam->input ? cam->front_fmt : &m10mo_pix_fmt;
+	return cam->input ? cam->front_fmt : cam->rear_fmt;
 }
 
 /* Whether the enabled input goes through the VFE pixel pipeline. */
 static bool camss_uses_pix(struct camss *cam)
 {
-	return camss_current_format(cam) == &front_nv12_pix_fmt;
+	return cam->input && cam->front_fmt != &front_pix_fmt;
 }
 
 static unsigned int camss_frame_size(struct camss *cam)
@@ -720,13 +742,14 @@ static void camss_ispif_config(struct camss *cam)
 static void camss_vfe_program_buffers(struct camss *cam, int slot, int chroma_slot,
 				      dma_addr_t dma)
 {
+	const struct v4l2_pix_format *fmt = camss_current_format(cam);
 	const struct camss_output *out = cam->output;
 	void __iomem *b = cam->vfe;
 
 	writel(dma, b + (slot == SLOT_PING ? VFE_WM_PING(out->luma_wm) :
 					     VFE_WM_PONG(out->luma_wm)));
-	if (out->chroma_offset)
-		writel(dma + out->chroma_offset,
+	if (out->semi_planar)
+		writel(dma + fmt->bytesperline * fmt->height,
 		       b + (chroma_slot == SLOT_PING ?
 			    VFE_WM_PING(out->chroma_wm) :
 			    VFE_WM_PONG(out->chroma_wm)));
@@ -740,6 +763,7 @@ static u32 camss_vfe_reg_update_value(struct camss *cam)
 /* Raw dump interface: the sensor data goes to memory unprocessed. */
 static void camss_vfe_config_rdi(struct camss *cam)
 {
+	const struct v4l2_pix_format *fmt = cam->rear_fmt;
 	void __iomem *b = cam->vfe;
 
 	writel(VFE_IRQ_COMPOSITE_MASK_VALUE, b + VFE_IRQ_COMPOSITE_MASK);
@@ -751,14 +775,19 @@ static void camss_vfe_config_rdi(struct camss *cam)
 	writel(VFE_RDI0_CFG_DEFAULT, b + VFE_RDI0_CFG);
 	writel(VFE_RDI1_CFG_DEFAULT, b + VFE_RDI1_CFG);
 
-	writel(VFE_WM_ENABLE, b + VFE_WM2_CFG);
-	writel(VFE_WM2_UB_VALUE, b + VFE_WM2_UB);
-	writel(VFE_WM2_IMAGE_SIZE_VALUE, b + VFE_WM2_IMAGE_SIZE);
-	writel(VFE_WM2_BUFFER_CFG_DEFAULT, b + VFE_WM2_BUFFER_CFG);
-	writel(VFE_WM_ENABLE, b + VFE_WM3_CFG);
-	writel(VFE_WM3_UB_VALUE, b + VFE_WM3_UB);
-	writel(VFE_WM3_IMAGE_SIZE_VALUE, b + VFE_WM3_IMAGE_SIZE);
-	writel(VFE_WM3_BUFFER_CFG_DEFAULT, b + VFE_WM3_BUFFER_CFG);
+	/* Y and VU count lines, so that the lines can be padded. */
+	writel(VFE_WM2_UB_VALUE, b + VFE_WM_UB(2));
+	writel(VFE_WM_IMAGE_SIZE_VAL(fmt->width, fmt->height),
+	       b + VFE_WM_IMAGE_SIZE(2));
+	writel(VFE_WM_BUFFER_CFG_VAL(fmt->bytesperline, fmt->height),
+	       b + VFE_WM_BUFFER_CFG(2));
+	writel(VFE_WM_CFG_LINE_BASED_ENABLE, b + VFE_WM_CFG(2));
+	writel(VFE_WM3_UB_VALUE, b + VFE_WM_UB(3));
+	writel(VFE_WM_IMAGE_SIZE_VAL(fmt->width, fmt->height / 2),
+	       b + VFE_WM_IMAGE_SIZE(3));
+	writel(VFE_WM_BUFFER_CFG_VAL(fmt->bytesperline, fmt->height / 2),
+	       b + VFE_WM_BUFFER_CFG(3));
+	writel(VFE_WM_CFG_LINE_BASED_ENABLE, b + VFE_WM_CFG(3));
 
 	writel(VFE_WM_ENABLE, b + VFE_WM4_CFG);
 	writel(cam->wm4_scratch_dma, b + VFE_WM4_PING);
@@ -768,8 +797,9 @@ static void camss_vfe_config_rdi(struct camss *cam)
 	writel(VFE_WM4_BUFFER_CFG_DEFAULT, b + VFE_WM4_BUFFER_CFG);
 
 	if (cam->input) {
-		/* One RDI0 stream, CID0, using WM2 only. */
-		writel(0, b + VFE_WM3_CFG);
+		/* One RDI0 stream, CID0, using WM2 only, frame based. */
+		writel(VFE_WM_ENABLE, b + VFE_WM_CFG(2));
+		writel(0, b + VFE_WM_CFG(3));
 		writel(0, b + VFE_WM4_CFG);
 		writel(0, b + VFE_RDI1_CFG);
 		writel(BIT(2), b + VFE_RDI0_CFG);
@@ -777,9 +807,9 @@ static void camss_vfe_config_rdi(struct camss *cam)
 		writel(VFE_BUS_XBAR_CFG1_VALUE, b + VFE_BUS_XBAR_CFG1);
 		writel(0, b + VFE_IRQ_COMPOSITE_MASK);
 		writel((DIV_ROUND_UP(FRONT_WIDTH * 10, 128) - 1) << 16 |
-		       (FRONT_HEIGHT - 1), b + VFE_WM2_IMAGE_SIZE);
+		       (FRONT_HEIGHT - 1), b + VFE_WM_IMAGE_SIZE(2));
 		writel((FRONT_STRIDE / 8) << 16 | (FRONT_HEIGHT - 1) << 4 | 3,
-		       b + VFE_WM2_BUFFER_CFG);
+		       b + VFE_WM_BUFFER_CFG(2));
 		/* VFE 3.3 BUS_IO_FORMAT_CFG lives at 0x6f8 (downstream). */
 		writel(0, b + VFE_RAW_IO_FORMAT);
 	}
@@ -894,8 +924,8 @@ static void camss_vfe_load_temp_colour_matrix(struct camss *cam)
 
 /*
  * Pixel pipeline for the front camera: CAMIF, linearization, demux, demosaic,
- * colour correction, gamma, colour conversion and 4:2:0 subsampling, written as NV12 by WM0 (Y)
- * and WM1 (CbCr).
+ * crop, colour correction, gamma, colour conversion and 4:2:0 subsampling,
+ * written by WM0 (Y) and WM1 (CbCr or CrCb).
  * The demosaic coefficient registers are left at their reset value of zero.
  */
 static void camss_vfe_config_pix(struct camss *cam)
@@ -908,21 +938,23 @@ static void camss_vfe_config_pix(struct camss *cam)
 	writel(0, b + VFE_IRQ_COMPOSITE_MASK);
 	writel(VFE_BUS_CFG_DEFAULT, b + VFE_BUS_CFG);
 	writel(VFE_XBAR_WM(0, VFE_XBAR_SRC_PIX_Y) |
-	       VFE_XBAR_WM(1, VFE_XBAR_SRC_PIX_CBCR), b + VFE_BUS_XBAR_CFG0);
+	       VFE_XBAR_WM(1, cam->front_fmt != &front_nv12_pix_fmt ?
+			      VFE_XBAR_SRC_PIX_CRCB : VFE_XBAR_SRC_PIX_CBCR),
+	       b + VFE_BUS_XBAR_CFG0);
 	writel(0, b + VFE_BUS_XBAR_CFG1);
 	writel(0, b + VFE_BUS_OUTPUT_CFG_1);
 	writel(0, b + VFE_RAW_IO_FORMAT);
 
 	writel(VFE_PIX_Y_UB_VALUE, b + VFE_WM_UB(0));
-	writel(VFE_WM_IMAGE_SIZE_VAL(FRONT_WIDTH, FRONT_HEIGHT),
+	writel(VFE_WM_IMAGE_SIZE_VAL(FRONT_YUV_WIDTH, FRONT_YUV_HEIGHT),
 	       b + VFE_WM_IMAGE_SIZE(0));
-	writel(VFE_WM_BUFFER_CFG_VAL(FRONT_NV12_STRIDE, FRONT_HEIGHT),
+	writel(VFE_WM_BUFFER_CFG_VAL(FRONT_YUV_STRIDE, FRONT_YUV_HEIGHT),
 	       b + VFE_WM_BUFFER_CFG(0));
 	writel(VFE_WM_CFG_LINE_BASED_ENABLE, b + VFE_WM_CFG(0));
 	writel(VFE_PIX_CBCR_UB_VALUE, b + VFE_WM_UB(1));
-	writel(VFE_WM_IMAGE_SIZE_VAL(FRONT_WIDTH, FRONT_HEIGHT / 2),
+	writel(VFE_WM_IMAGE_SIZE_VAL(FRONT_YUV_WIDTH, FRONT_YUV_HEIGHT / 2),
 	       b + VFE_WM_IMAGE_SIZE(1));
-	writel(VFE_WM_BUFFER_CFG_VAL(FRONT_NV12_STRIDE, FRONT_HEIGHT / 2),
+	writel(VFE_WM_BUFFER_CFG_VAL(FRONT_YUV_STRIDE, FRONT_YUV_HEIGHT / 2),
 	       b + VFE_WM_BUFFER_CFG(1));
 	writel(VFE_WM_CFG_LINE_BASED_ENABLE, b + VFE_WM_CFG(1));
 
@@ -939,13 +971,19 @@ static void camss_vfe_config_pix(struct camss *cam)
 	writel(VFE_CORE_CFG_PATTERN_GRBG, b + VFE_CORE_CFG);
 	writel(VFE_MODULE_CFG_LINEARIZATION |
 	       VFE_MODULE_CFG_DEMUX | VFE_MODULE_CFG_DEMOSAIC |
-	       VFE_MODULE_CFG_COLOR_CORRECTION |
+	       VFE_MODULE_CFG_FOV_CROP | VFE_MODULE_CFG_COLOR_CORRECTION |
 	       VFE_MODULE_CFG_GAMMA | VFE_MODULE_CFG_RGB_TO_YCBCR |
 	       VFE_MODULE_CFG_CHROMA_420,
 	       b + VFE_MODULE_CFG);
+	writel(VFE_FOV_CROP_VAL((FRONT_WIDTH - FRONT_YUV_WIDTH) / 2,
+				FRONT_YUV_WIDTH), b + VFE_FOV_CROP_WIDTH);
+	writel(VFE_FOV_CROP_VAL((FRONT_HEIGHT - FRONT_YUV_HEIGHT) / 2,
+				FRONT_YUV_HEIGHT), b + VFE_FOV_CROP_HEIGHT);
 
 	writel(VFE_DEMUX_CFG_PERIOD_BAYER, b + VFE_DEMUX_CFG);
-	writel(TEMP_FRONT_WB_GAIN_RB, b + VFE_DEMUX_GAIN_RB);
+	writel(VFE_DEMUX_GAIN_VAL(cam->red_balance->cur.val,
+				  cam->blue_balance->cur.val),
+	       b + VFE_DEMUX_GAIN_RB);
 	writel(VFE_DEMUX_GAIN_UNITY, b + VFE_DEMUX_GAIN_G);
 	writel(VFE_DEMUX_EVEN_CFG_GRBG, b + VFE_DEMUX_EVEN_CFG);
 	writel(VFE_DEMUX_ODD_CFG_GRBG, b + VFE_DEMUX_ODD_CFG);
@@ -984,25 +1022,67 @@ static void camss_vfe_config_pix(struct camss *cam)
 	camss_vfe_load_gamma(cam);
 	camss_vfe_load_temp_colour_matrix(cam);
 
-	/* Line based writers have to load their sizes before CAMIF starts. */
-	writel(VFE_BUS_CMD_RELOAD_WM(0) | VFE_BUS_CMD_RELOAD_WM(1),
-	       b + VFE_BUS_CMD);
 }
 
-static int camss_vfe_config(struct camss *cam)
+static int camss_vfe_reset(struct camss *cam)
 {
 	void __iomem *b = cam->vfe;
-	int i, wm;
+	int i;
 
 	writel(0, b + VFE_IRQ_MASK_0);
 	writel(0, b + VFE_IRQ_MASK_1);
-	writel(1, b + VFE_GLOBAL_RESET);
+	writel(VFE_GLOBAL_RESET_ALL, b + VFE_GLOBAL_RESET);
 	for (i = 0; i < CAMSS_RESET_RETRIES; i++) {
 		if (readl(b + VFE_IRQ_STATUS_1) & VFE_RESET_DONE)
 			break;
 		usleep_range(CAMSS_RESET_POLL_MIN_US, CAMSS_RESET_POLL_MAX_US);
 	}
 	writel(VFE_RESET_DONE_MASK, b + VFE_IRQ_CLEAR_1);
+
+	return i < CAMSS_RESET_RETRIES ? 0 : -ETIMEDOUT;
+}
+
+/*
+ * Let the writers finish their bursts before the clocks stop and the buffers
+ * are unmapped. A burst cut off in the middle blocks the bus interface: every
+ * later stream then only gets writer overflows and not a single frame.
+ */
+static void camss_vfe_halt(struct camss *cam)
+{
+	void __iomem *b = cam->vfe;
+	u32 val;
+
+	writel(VFE_CAMIF_COMMAND_STOP_NOW, b + VFE_CAMIF_COMMAND);
+	writel(VFE_AXI_CMD_HALT, b + VFE_AXI_CMD);
+	if (readl_poll_timeout(b + VFE_AXI_STATUS, val,
+			       val & VFE_AXI_STATUS_HALTED,
+			       CAMSS_RESET_POLL_MIN_US, CAMSS_HALT_TIMEOUT_US))
+		dev_warn(cam->dev, "bus interface did not halt\n");
+	writel(0, b + VFE_AXI_CMD);
+
+	if (camss_vfe_reset(cam))
+		dev_warn(cam->dev, "reset after the stream timed out\n");
+}
+
+/* Line based writers have to load their sizes before the frames start. */
+static void camss_vfe_reload_writers(struct camss *cam)
+{
+	const struct camss_output *out = cam->output;
+	u32 cmd = VFE_BUS_CMD_RELOAD_WM(4) | VFE_BUS_CMD_RELOAD_WM(out->luma_wm);
+
+	if (out->semi_planar)
+		cmd |= VFE_BUS_CMD_RELOAD_WM(out->chroma_wm);
+	writel(cmd, cam->vfe + VFE_BUS_CMD);
+}
+
+static int camss_vfe_config(struct camss *cam)
+{
+	void __iomem *b = cam->vfe;
+	int ret, wm;
+
+	ret = camss_vfe_reset(cam);
+	if (ret)
+		return ret;
 
 	/*
 	 * The global reset leaves the write masters as they were. One left
@@ -1033,14 +1113,14 @@ static int camss_vfe_config(struct camss *cam)
 		camss_vfe_config_pix(cam);
 	else
 		camss_vfe_config_rdi(cam);
+	camss_vfe_reload_writers(cam);
 
 	writel(VFE_CAMIF_COMMAND_VALUE, b + VFE_CAMIF_COMMAND);
 	writel(VFE_AXI_CFG_DEFAULT, b + VFE_AXI_CFG);
 	writel(VFE_PIXEL_IF_CFG_DEFAULT, b + VFE_PIXEL_IF_CFG);
-	writel(VFE_BUS_CMD_VALUE, b + VFE_BUS_CMD);
 	writel(camss_vfe_reg_update_value(cam), b + VFE_REG_UPDATE_CMD);
 
-	return i < CAMSS_RESET_RETRIES ? 0 : -ETIMEDOUT;
+	return 0;
 }
 
 /* A writer's set ping/pong bit identifies pong as its active slot. */
@@ -1182,8 +1262,18 @@ static void camss_return_buffers(struct camss *cam, unsigned int state)
 	}
 }
 
+static void camss_free_sink(struct camss *cam)
+{
+	dma_free_attrs(cam->dev, cam->sink_size, cam->sink, cam->sink_dma,
+		       CAMSS_SINK_ATTRS);
+	cam->sink = NULL;
+}
+
 static int camss_start_streaming(struct vb2_queue *q, unsigned int count)
 {
+	struct v4l2_subdev_format sensor_fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
 	struct camss *cam = vb2_get_drv_priv(q);
 	struct camss_buffer *buf;
 	unsigned long flags;
@@ -1196,13 +1286,32 @@ static int camss_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (!cam->input)
 		cam->output = &camss_rear_nv21;
 	else if (camss_uses_pix(cam))
-		cam->output = &camss_front_nv12;
+		cam->output = &camss_front_yuv;
 	else
 		cam->output = &camss_front_raw;
 	cam->done_irqs_seen = 0;
+
+	/* The writers of the raw dump interface take the size as it comes. */
+	ret = v4l2_subdev_call(cam->sensor, pad, get_fmt, NULL, &sensor_fmt);
+	if (ret)
+		goto err_return;
+	if (!cam->input && (sensor_fmt.format.width != cam->rear_fmt->width ||
+			    sensor_fmt.format.height != cam->rear_fmt->height)) {
+		ret = -EPIPE;
+		goto err_return;
+	}
+
 	ret = camss_select_csi(cam);
 	if (ret)
 		goto err_return;
+
+	cam->sink_size = camss_frame_size(cam);
+	cam->sink = dma_alloc_attrs(cam->dev, cam->sink_size, &cam->sink_dma,
+				    GFP_KERNEL, CAMSS_SINK_ATTRS);
+	if (!cam->sink) {
+		ret = -ENOMEM;
+		goto err_return;
+	}
 
 	spin_lock_irqsave(&cam->buf_lock, flags);
 	for (i = 0; i < 2; i++) {
@@ -1216,12 +1325,12 @@ static int camss_start_streaming(struct vb2_queue *q, unsigned int count)
 	spin_unlock_irqrestore(&cam->buf_lock, flags);
 	if (!cam->slot[SLOT_PING]) {
 		ret = -EINVAL;
-		goto err_return;
+		goto err_free_sink;
 	}
 
 	ret = camss_clks_on(cam);
 	if (ret)
-		goto err_return;
+		goto err_free_sink;
 
 	camss_csiphy_config(cam);
 	camss_csid_config(cam);
@@ -1238,15 +1347,18 @@ static int camss_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto err_irq_off;
 
-	writel(VFE_BUS_CMD_VALUE, cam->vfe + VFE_BUS_CMD);
+	camss_vfe_reload_writers(cam);
 	writel(camss_vfe_reg_update_value(cam), cam->vfe + VFE_REG_UPDATE_CMD);
 
 	return 0;
 
 err_irq_off:
 	disable_irq(cam->irq);
+	camss_vfe_halt(cam);
 err_clks_off:
 	camss_clks_off(cam);
+err_free_sink:
+	camss_free_sink(cam);
 err_return:
 	camss_return_buffers(cam, VB2_BUF_STATE_QUEUED);
 	return ret;
@@ -1258,9 +1370,47 @@ static void camss_stop_streaming(struct vb2_queue *q)
 
 	/* Waits for a running handler, which must not outlive the clocks. */
 	disable_irq(cam->irq);
+	camss_vfe_halt(cam);
 	v4l2_subdev_call(cam->sensor, video, s_stream, 0);
 	camss_clks_off(cam);
+	camss_free_sink(cam);
 	camss_return_buffers(cam, VB2_BUF_STATE_ERROR);
+}
+
+/* Called with the lock of the video device, which streaming takes too. */
+static int camss_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct camss *cam = container_of(ctrl->handler, struct camss, ctrls);
+
+	if (!vb2_start_streaming_called(&cam->vbq) || !camss_uses_pix(cam))
+		return 0;
+
+	writel(VFE_DEMUX_GAIN_VAL(cam->red_balance->val, cam->blue_balance->val),
+	       cam->vfe + VFE_DEMUX_GAIN_RB);
+	writel(camss_vfe_reg_update_value(cam), cam->vfe + VFE_REG_UPDATE_CMD);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops camss_ctrl_ops = {
+	.s_ctrl = camss_set_ctrl,
+};
+
+static int camss_init_controls(struct camss *cam)
+{
+	v4l2_ctrl_handler_init(&cam->ctrls, 2);
+	cam->red_balance = v4l2_ctrl_new_std(&cam->ctrls, &camss_ctrl_ops,
+					     V4L2_CID_RED_BALANCE,
+					     CAMSS_BALANCE_MIN,
+					     CAMSS_BALANCE_MAX, 1,
+					     CAMSS_RED_BALANCE_DEFAULT);
+	cam->blue_balance = v4l2_ctrl_new_std(&cam->ctrls, &camss_ctrl_ops,
+					      V4L2_CID_BLUE_BALANCE,
+					      CAMSS_BALANCE_MIN,
+					      CAMSS_BALANCE_MAX, 1,
+					      CAMSS_BLUE_BALANCE_DEFAULT);
+	if (!cam->ctrls.error)
+		v4l2_ctrl_cluster(2, &cam->red_balance);
+	return cam->ctrls.error;
 }
 
 static const struct vb2_ops camss_vb2_ops = {
@@ -1284,11 +1434,22 @@ static int camss_vidioc_querycap(struct file *file, void *priv,
 	return 0;
 }
 
-static const struct v4l2_pix_format *camss_format_by_fourcc(u32 fourcc)
+/* The smallest size that is wide enough, or the largest one. */
+static const struct v4l2_pix_format *camss_find_nv21_format(u32 width)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(camss_nv21_pix_fmts) - 1; i++)
+		if (width <= camss_nv21_pix_fmts[i].width)
+			break;
+	return &camss_nv21_pix_fmts[i];
+}
+
+static const struct v4l2_pix_format *camss_find_format(u32 fourcc, u32 width)
 {
 	switch (fourcc) {
 	case V4L2_PIX_FMT_NV21:
-		return &m10mo_pix_fmt;
+		return camss_find_nv21_format(width);
 	case V4L2_PIX_FMT_SGRBG10P:
 		return &front_pix_fmt;
 	case V4L2_PIX_FMT_NV12:
@@ -1359,10 +1520,9 @@ static int camss_vidioc_enum_fmt(struct file *file, void *priv,
 		f->pixelformat = V4L2_PIX_FMT_NV21;
 		break;
 	case MEDIA_BUS_FMT_SGRBG10_1X10:
-		if (f->index > 1)
+		if (f->index >= ARRAY_SIZE(all))
 			return -EINVAL;
-		f->pixelformat = f->index ? V4L2_PIX_FMT_SGRBG10P :
-					    V4L2_PIX_FMT_NV12;
+		f->pixelformat = all[f->index];
 		break;
 	default:
 		return -EINVAL;
@@ -1381,7 +1541,7 @@ static int camss_vidioc_try_fmt(struct file *file, void *priv,
 				struct v4l2_format *f)
 {
 	const struct v4l2_pix_format *fmt =
-		camss_format_by_fourcc(f->fmt.pix.pixelformat);
+		camss_find_format(f->fmt.pix.pixelformat, f->fmt.pix.width);
 
 	/* Format probing must not depend on which sensor link is enabled. */
 	f->fmt.pix = fmt ? *fmt : *camss_current_format(video_drvdata(file));
@@ -1392,16 +1552,16 @@ static int camss_vidioc_s_fmt(struct file *file, void *priv,
 			      struct v4l2_format *f)
 {
 	struct camss *cam = video_drvdata(file);
+	/* The enabled sensor link selects the camera, not the size. */
 	const struct v4l2_pix_format *fmt =
-		camss_format_by_fourcc(f->fmt.pix.pixelformat);
+		camss_find_format(f->fmt.pix.pixelformat, FRONT_WIDTH);
 
 	if (vb2_is_busy(&cam->vbq))
 		return -EBUSY;
-	/*
-	 * The enabled sensor link selects the camera. Only the front one has a
-	 * choice of formats.
-	 */
-	if (cam->input && (fmt == &front_pix_fmt || fmt == &front_nv12_pix_fmt))
+	/* The rear camera has several sizes, the front one several formats. */
+	if (!cam->input)
+		cam->rear_fmt = camss_find_nv21_format(f->fmt.pix.width);
+	else if (fmt)
 		cam->front_fmt = fmt;
 	f->fmt.pix = *camss_current_format(cam);
 	return 0;
@@ -1410,10 +1570,17 @@ static int camss_vidioc_s_fmt(struct file *file, void *priv,
 static int camss_vidioc_enum_framesizes(struct file *file, void *priv,
 					struct v4l2_frmsizeenum *fsize)
 {
-	const struct v4l2_pix_format *fmt = camss_format_by_fourcc(fsize->pixel_format);
+	const struct v4l2_pix_format *fmt;
 
-	if (fsize->index || !fmt)
-		return -EINVAL;
+	if (fsize->pixel_format == V4L2_PIX_FMT_NV21) {
+		if (fsize->index >= ARRAY_SIZE(camss_nv21_pix_fmts))
+			return -EINVAL;
+		fmt = &camss_nv21_pix_fmts[fsize->index];
+	} else {
+		fmt = camss_find_format(fsize->pixel_format, 0);
+		if (fsize->index || !fmt)
+			return -EINVAL;
+	}
 	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 	fsize->discrete.width = fmt->width;
 	fsize->discrete.height = fmt->height;
@@ -1423,7 +1590,8 @@ static int camss_vidioc_enum_framesizes(struct file *file, void *priv,
 static int camss_vidioc_enum_frameintervals(struct file *file, void *priv,
 					    struct v4l2_frmivalenum *fival)
 {
-	const struct v4l2_pix_format *fmt = camss_format_by_fourcc(fival->pixel_format);
+	const struct v4l2_pix_format *fmt =
+		camss_find_format(fival->pixel_format, fival->width);
 
 	if (fival->index || !fmt || fival->width != fmt->width ||
 	    fival->height != fmt->height)
@@ -1559,7 +1727,8 @@ static int camss_probe(struct platform_device *pdev)
 	if (!cam)
 		return -ENOMEM;
 	cam->dev = dev;
-	cam->front_fmt = &front_nv12_pix_fmt;
+	cam->rear_fmt = &camss_nv21_pix_fmts[0];
+	cam->front_fmt = camss_find_nv21_format(FRONT_YUV_WIDTH);
 	cam->vdda = devm_regulator_get(dev, "vdda");
 	if (IS_ERR(cam->vdda))
 		return dev_err_probe(dev, PTR_ERR(cam->vdda), "receiver analog supply\n");
@@ -1618,6 +1787,11 @@ static int camss_probe(struct platform_device *pdev)
 	}
 	camss_release_rdi_resets(cam);
 
+	/* The IOMMU makes any dma-buf contiguous: do not let it be split. */
+	ret = vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
+	if (ret)
+		goto err_mmcc;
+
 	cam->rsts = devm_reset_control_array_get_exclusive(dev);
 	if (IS_ERR(cam->rsts)) {
 		ret = PTR_ERR(cam->rsts);
@@ -1630,15 +1804,6 @@ static int camss_probe(struct platform_device *pdev)
 					       &cam->wm4_scratch_dma,
 					       GFP_KERNEL);
 	if (!cam->wm4_scratch) {
-		ret = -ENOMEM;
-		goto err_mmcc;
-	}
-
-	cam->sink = dmam_alloc_coherent(dev,
-					max3(M10MO_FRAME_SIZE, FRONT_FRAME_SIZE,
-					     FRONT_NV12_FRAME_SIZE),
-					&cam->sink_dma, GFP_KERNEL);
-	if (!cam->sink) {
 		ret = -ENOMEM;
 		goto err_mmcc;
 	}
@@ -1675,9 +1840,14 @@ static int camss_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_media;
 
+	ret = camss_init_controls(cam);
+	if (ret)
+		goto err_ctrls;
+
 	strscpy(cam->vdev.name, "msm8960-camss", sizeof(cam->vdev.name));
 	cam->vdev.v4l2_dev = &cam->v4l2;
 	cam->vdev.queue = &cam->vbq;
+	cam->vdev.ctrl_handler = &cam->ctrls;
 	cam->vdev.lock = &cam->lock;
 	cam->vdev.fops = &camss_fops;
 	cam->vdev.ioctl_ops = &camss_ioctl_ops;
@@ -1690,12 +1860,12 @@ static int camss_probe(struct platform_device *pdev)
 	cam->vpad.flags = MEDIA_PAD_FL_SINK;
 	ret = media_entity_pads_init(&cam->vdev.entity, 1, &cam->vpad);
 	if (ret)
-		goto err_media;
+		goto err_ctrls;
 
 	video_set_drvdata(&cam->vdev, cam);
 	ret = video_register_device(&cam->vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
-		goto err_media;
+		goto err_ctrls;
 
 	ret = camss_parse_sensor(cam);
 	if (ret)
@@ -1703,6 +1873,8 @@ static int camss_probe(struct platform_device *pdev)
 
 	return 0;
 
+err_ctrls:
+	v4l2_ctrl_handler_free(&cam->ctrls);
 err_media:
 	media_device_unregister(&cam->mdev);
 err_v4l2:
@@ -1722,6 +1894,7 @@ static void camss_remove(struct platform_device *pdev)
 	v4l2_async_nf_cleanup(&cam->notifier);
 	video_unregister_device(&cam->vdev);
 	vb2_queue_release(&cam->vbq);
+	v4l2_ctrl_handler_free(&cam->ctrls);
 	v4l2_device_unregister(&cam->v4l2);
 	media_device_unregister(&cam->mdev);
 	media_device_cleanup(&cam->mdev);
