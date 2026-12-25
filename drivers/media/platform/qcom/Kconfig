@@ -9,7 +9,7 @@ source "drivers/media/platform/qcom/venus/Kconfig"
 config VIDEO_MSM8960_VIDC
 	tristate "Qualcomm APQ8064 VIDC H.264 encoder and decoder"
 	depends on ARM && OF && ARM_DMA_USE_IOMMU && MSM_IOMMU
-	depends on PM && MFD_QCOM_RPM=y
+	depends on PM && MFD_QCOM_RPM=y && KERNEL_MODE_NEON
 	select QCOM_APQ8064_VIDC_PD
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_DMA_CONTIG

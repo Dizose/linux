@@ -2,8 +2,10 @@
 /*
  * Qualcomm APQ8064 VIDC H.264 encoder and decoder.
  *
- * Mailbox commands follow downstream drivers/video/msm/vidc/1080p/ddl/. The
- * CPU copies frames between client buffers and the firmware arena.
+ * Mailbox commands follow downstream drivers/video/msm/vidc/1080p/ddl/. One
+ * running firmware serves all streams, whose commands take turns. The CPU
+ * copies frames between client buffers and those of the firmware, except for
+ * pictures the encoder can read where they are.
  */
 
 #include <linux/align.h>
@@ -12,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -19,6 +22,8 @@
 #include <linux/iopoll.h>
 #include <linux/kref.h>
 #include <linux/limits.h>
+#include <linux/list.h>
+#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -38,44 +43,48 @@
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-vmalloc.h>
 
+#include <asm/simd.h>
+
 #define VIDC_FIRMWARE			"vidc_1080p.fw"
 #define VIDC_FW_SIZE			SZ_1M
 #define VIDC_FW_ALIGN			SZ_128K
 #define VIDC_GLOBAL_CONTEXT_SIZE		(800 * SZ_1K)
 #define VIDC_ENC_CONTEXT_SIZE		(20 * SZ_1K)
+#define VIDC_ENC_HEADER_MAX		SZ_4K
 #define VIDC_DEC_CONTEXT_SIZE		(800 * SZ_1K)
 #define VIDC_DEC_DESC_SIZE		SZ_128K
-#define VIDC_DEC_STREAM_SIZE		SZ_512K
+/*
+ * Room for one access unit, chosen by the client with the size of its OUTPUT
+ * buffers. 1920x1088 takes up to 1.5 MiB at level 4.
+ */
+#define VIDC_DEC_STREAM_MIN		SZ_64K
+#define VIDC_DEC_STREAM_DEFAULT		SZ_1M
+#define VIDC_DEC_STREAM_MAX		SZ_2M
 #define VIDC_DEC_MAX_DPB		32
+/*
+ * Slots on top of those the firmware asks for: one is copied out while it
+ * decodes the next picture into another.
+ */
+#define VIDC_DEC_EXTRA_DPB		2
 /*
  * Large intra frames take 60-100 ms to decode. Queue enough buffers to hide
  * this at 30 fps; GStreamer also uses this value for latency.
  */
 #define VIDC_DEC_CAPTURE_MIN		8
-/* Split de-tiling across this many CPUs for large pictures. */
-#define VIDC_DETILE_THREADS		4
-#define VIDC_DETILE_MIN_HEIGHT		720
-/* Smallest width the decoder's firmware arena is sized for. */
-#define VIDC_DEC_MIN_ARENA_WIDTH	256
-/* Largest supported coded size: 1920x1088 is 8160 macroblocks, level 4.0. */
-#define VIDC_DEC_MAX_WIDTH		1920
-#define VIDC_DEC_MAX_HEIGHT		1088
-/* DPB memory limit; this determines the number of slots. */
-#define VIDC_DEC_DPB_BUDGET		(56 * SZ_1M)
-/* Decoder buffer offsets from the firmware base. */
-#define VIDC_DEC_SHARED_OFFSET		(VIDC_FW_SIZE + VIDC_DEC_CONTEXT_SIZE)
+/* Downstream takes 32x16 and up. */
+#define VIDC_DEC_MIN_SIZE		32
+/* Decoder buffers from the start of its work area. */
+#define VIDC_DEC_SHARED_OFFSET		VIDC_DEC_CONTEXT_SIZE
 #define VIDC_DEC_DESC_OFFSET		(VIDC_DEC_SHARED_OFFSET + SZ_4K)
-#define VIDC_DEC_STREAM_OFFSET		(VIDC_DEC_DESC_OFFSET + VIDC_DEC_DESC_SIZE)
-#define VIDC_DEC_VERT_NBOR_OFFSET	ALIGN(VIDC_DEC_STREAM_OFFSET + VIDC_DEC_STREAM_SIZE, SZ_8K)
+#define VIDC_DEC_VERT_NBOR_OFFSET	ALIGN(VIDC_DEC_DESC_OFFSET + VIDC_DEC_DESC_SIZE, SZ_8K)
 #define VIDC_DEC_NBOR_IP_OFFSET		(VIDC_DEC_VERT_NBOR_OFFSET + SZ_16K)
-#define VIDC_DEC_DPB_OFFSET		(VIDC_DEC_NBOR_IP_OFFSET + SZ_32K)
+#define VIDC_DEC_STREAM_OFFSET		(VIDC_DEC_NBOR_IP_OFFSET + SZ_32K)
 
-/*
- * Encoder command and header offsets from the firmware base. Frame buffers
- * depend on the negotiated size.
- */
-#define VIDC_ENC_SHARED_OFFSET		(VIDC_FW_SIZE + VIDC_ENC_CONTEXT_SIZE)
-#define VIDC_ENC_STREAM_OFFSET		(VIDC_ENC_SHARED_OFFSET + SZ_4K)
+/* The codec only reaches addresses above its firmware, and these in 2 KiB steps. */
+#define VIDC_ADDRESS_RANGE		SZ_256M
+#define VIDC_ADDRESS_STEP		SZ_2K
+/* As many as downstream lets in. */
+#define VIDC_MAX_STREAMS		4
 
 #define VIDC_DEFAULT_WIDTH		128
 #define VIDC_DEFAULT_HEIGHT		128
@@ -83,25 +92,40 @@
 #define VIDC_DEFAULT_GOP		30
 #define VIDC_DEFAULT_FPS		30
 /*
- * Assume 60 fps until the stream rate is known, so 720p60 gets 200 MHz.
- * Decoding at 133 MHz leaves too little time between pictures.
+ * The clock has to stay as it is while the codec is powered, and another
+ * stream can join at any time. So all of them get the rate of 1080p30.
  */
-#define VIDC_DEC_ASSUMED_FPS		60
+#define VIDC_CORE_RATE			200000000
 /* Firmware errors that only reject one input; downstream carries on with the next one. */
-#define VIDC_ERR_SYNC_POINT_NOT_RECEIVED	171	/* no IDR or recovery point yet */
-#define VIDC_ERR_NON_FRAME_DATA_RECEIVED	123	/* input holds no slice data */
+#define VIDC_ERR_PROFILE		27	/* a feature outside of the profile */
+#define VIDC_ERR_RESOLUTION		28
+#define VIDC_ERR_HEADER_NOT_FOUND	52
+#define VIDC_ERR_STREAM_EXHAUSTED	82	/* up to VIDC_ERR_BITPLANE */
+#define VIDC_ERR_DMA_NOT_COMPLETE	84	/* except this one */
+#define VIDC_ERR_BITPLANE		89
+#define VIDC_ERR_RESOLUTION_MISMATCH	112	/* up to VIDC_ERR_NO_FRAME_DATA */
+#define VIDC_ERR_UNPAIRED_FIELD		122
+#define VIDC_ERR_NO_FRAME_DATA		123	/* input holds no slice data */
+#define VIDC_ERR_NALU_HEADER		128	/* up to VIDC_ERR_NON_IDR */
+#define VIDC_ERR_NON_IDR		132
+#define VIDC_ERR_NO_SYNC_POINT		171	/* no IDR or recovery point yet */
+/* Warnings come with a good result, for example of a concealed picture. */
+#define VIDC_WARN_FLUSHED		145	/* up to VIDC_WARN_NO_METADATA */
+#define VIDC_WARN_NO_METADATA		170
+#define VIDC_WARN_NOT_DEBLOCKED		178	/* up to VIDC_WARN_MISSING_MB */
+#define VIDC_WARN_MISSING_MB		191
 #define VIDC_RET_ERROR			32
-#define VIDC_LOW_RATE_MAX_MBPS		37900
-#define VIDC_HD_RATE_MAX_MBPS		108000
 #define VIDC_RC_RATE_SCALE		1000
 #define VIDC_TIME_RESOLUTION		30000
 #define VIDC_MIN_WIDTH			128
 #define VIDC_MIN_HEIGHT			128
+/* Either way up: 1920x1088 or 1088x1920, 8160 macroblocks. */
 #define VIDC_MAX_WIDTH			1920
-#define VIDC_MAX_HEIGHT			1088
+#define VIDC_MAX_HEIGHT			1920
+#define VIDC_MAX_MBS			8160
 #define VIDC_MAX_STRIDE			2048
 #define VIDC_MIN_BITRATE			16000
-#define VIDC_MAX_BITRATE			10000000
+#define VIDC_MAX_BITRATE			20000000
 #define VIDC_DEFAULT_BITRATE		128000
 
 #define VIDC_SW_RESET			0x0000
@@ -146,8 +170,8 @@
 #define VIDC_DEC_CONSUMED			0x2018
 #define VIDC_DEC_DISPLAY_STATUS		0x201c
 #define VIDC_DEC_DECODE_STATUS		0x202c
-/* Coding bit 3 and resolution-change bits 7:6; bit 8 only flags crop. */
-#define VIDC_DEC_DECODE_UNSUPPORTED	(BIT(3) | GENMASK(7, 6))
+/* Resolution-change bits; bit 3 tells interlaced coding, bit 8 only flags crop. */
+#define VIDC_DEC_DECODE_UNSUPPORTED	GENMASK(7, 6)
 #define VIDC_DEC_DISPLAY_Y		0x2010
 #define VIDC_DEC_DISPLAY_C		0x2014
 #define VIDC_DEC_FRAME_TYPE		0x2020
@@ -224,6 +248,9 @@
 #define VIDC_PCACHE_SLOTS			19
 
 /* Shared command memory fields use byte offsets, unlike buffer registers. */
+#define VIDC_SHARED_PARAM_CHANGE		0x2c
+#define VIDC_PARAM_CHANGE_BITRATE	BIT(2)
+#define VIDC_SHARED_NEW_BITRATE		0x90
 #define VIDC_SHARED_VOP_TIMING		0x30
 #define VIDC_VOP_TIMING_ENABLE		BIT(31)
 #define VIDC_SHARED_PB_QP			0x70
@@ -239,19 +266,26 @@
 #define VIDC_SHARED_DEC_ALLOC_CHROMA	0x68
 #define VIDC_SHARED_DEC_ALLOC_MV		0x6c
 #define VIDC_SHARED_DEC_START_BYTE	0x18
-#define VIDC_SHARED_DEC_SET_TAG		0x04
-#define VIDC_SHARED_DEC_TOP_TAG		0x08
+#define VIDC_SHARED_DEC_STATUS		0x00
+#define VIDC_DEC_MORE_FIELD		BIT(2)
 
 #define VIDC_CMD_OPEN_CH			1
 #define VIDC_CMD_CLOSE_CH			2
 #define VIDC_CMD_SYS_INIT			3
+/* Downstream does not have these two; the firmware does, like that of Samsung's MFC v5. */
+#define VIDC_CMD_SLEEP			5
+#define VIDC_CMD_WAKEUP			6
 #define VIDC_RET_OPEN_CH			1
 #define VIDC_RET_CLOSE_CH			2
 #define VIDC_RET_SEQ_DONE			4
 #define VIDC_RET_FRAME_DONE		5
 #define VIDC_RET_SYS_INIT			8
 #define VIDC_RET_FW_STATUS		9
+#define VIDC_RET_SLEEP			10
+#define VIDC_RET_WAKEUP			11
 #define VIDC_RET_INIT_BUFFERS		15
+/* Longer than between two pictures of a slow video. */
+#define VIDC_IDLE_MS			500
 #define VIDC_CODEC_H264_ENCODE		16
 #define VIDC_CODEC_H264_DECODE		0
 #define VIDC_CONTEXT_INITIALIZED		BIT(29)
@@ -273,6 +307,8 @@ struct vidc_picture {
 	unsigned int index;
 	bool force_keyframe;
 	u16 delta;
+	u32 bitrate;		/* new target, or 0 */
+	u32 input_y, input_c;	/* offsets from the firmware base */
 	u32 size;
 	u32 type;
 	u32 count;
@@ -280,6 +316,8 @@ struct vidc_picture {
 
 struct vidc_layout {
 	u32 width, height, level;
+	u32 stride;		/* of the pictures the encoder reads */
+	u32 context, shared, header;
 	u32 luma[4], chroma[4];
 	u32 recon_y_size, recon_c_size;
 	u32 mv, colzero, md, pred, nbor, mbinfo;
@@ -291,7 +329,8 @@ struct vidc_layout {
 /*
  * Buffer layout from downstream ddl_get_yuv_buf_size() and
  * ddl_calc_enc_hw_buffers_size(). Reserve four tiled recon surfaces and MB
- * info.
+ * info. The offsets start at zero until vidc_layout_move(). The decoder uses
+ * the size only.
  */
 static void vidc_layout_init(struct vidc_layout *l, u32 width, u32 height)
 {
@@ -299,12 +338,13 @@ static void vidc_layout_init(struct vidc_layout *l, u32 width, u32 height)
 	u32 mbs = mb_x * mb_y;
 	u32 y_size = ALIGN(ALIGN(width, 128) * ALIGN(height, 32), SZ_8K);
 	u32 c_size = ALIGN(ALIGN(width, 128) * ALIGN(height / 2, 32), SZ_8K);
-	u32 cursor = ALIGN(VIDC_ENC_STREAM_OFFSET + SZ_4K, SZ_8K);
+	u32 cursor = 0;
 	unsigned int i;
 
 	*l = (struct vidc_layout) {
 		.width = width,
 		.height = height,
+		.stride = ALIGN(width, 16),
 		.recon_y_size = y_size,
 		.recon_c_size = c_size,
 		/*
@@ -316,6 +356,12 @@ static void vidc_layout_init(struct vidc_layout *l, u32 width, u32 height)
 			 mbs <= 1350 && max(mb_x, mb_y) <= 113 ? 30 :
 			 mbs <= 3600 ? 31 : 40,
 	};
+	l->context = cursor;
+	cursor += VIDC_ENC_CONTEXT_SIZE;
+	l->shared = cursor;
+	cursor += SZ_4K;
+	l->header = cursor;
+	cursor = ALIGN(cursor + VIDC_ENC_HEADER_MAX, SZ_8K);
 	for (i = 0; i < ARRAY_SIZE(l->luma); i++) {
 		l->luma[i] = cursor;
 		cursor += y_size;
@@ -337,8 +383,8 @@ static void vidc_layout_init(struct vidc_layout *l, u32 width, u32 height)
 	l->mbinfo = cursor;
 	cursor += ALIGN(mb_x * mb_y * 6 * 8, SZ_2K);
 	l->work_end = cursor;
-	l->input_y_size = ALIGN(width * height, SZ_2K);
-	l->input_c_size = ALIGN(width * (height / 2), SZ_2K);
+	l->input_y_size = ALIGN(l->stride * height, SZ_2K);
+	l->input_c_size = ALIGN(l->stride * (height / 2), SZ_2K);
 	l->input_y = ALIGN(cursor, SZ_8K);
 	l->input_c = l->input_y + l->input_y_size;
 	l->stream = l->input_c + l->input_c_size;
@@ -346,6 +392,31 @@ static void vidc_layout_init(struct vidc_layout *l, u32 width, u32 height)
 	l->stream_size = max_t(u32, SZ_64K,
 			       ALIGN(2 * (l->input_y_size + l->input_c_size), SZ_4K));
 	l->end = l->stream + l->stream_size;
+}
+
+/* Turns the offsets into ones from the firmware base. */
+static void vidc_layout_move(struct vidc_layout *l, u32 base)
+{
+	unsigned int i;
+
+	l->context += base;
+	l->shared += base;
+	l->header += base;
+	for (i = 0; i < ARRAY_SIZE(l->luma); i++) {
+		l->luma[i] += base;
+		l->chroma[i] += base;
+	}
+	l->mv += base;
+	l->colzero += base;
+	l->md += base;
+	l->pred += base;
+	l->nbor += base;
+	l->mbinfo += base;
+	l->work_end += base;
+	l->input_y += base;
+	l->input_c += base;
+	l->stream += base;
+	l->end += base;
 }
 
 struct vidc_enc_params {
@@ -370,22 +441,45 @@ static const struct vidc_enc_params vidc_default_params = {
 /* Exact frame intervals on the 30000 Hz VOP clock; keep 30 fps at index 0. */
 static const u32 vidc_frame_rates[] = { 30, 25, 24, 15 };
 
+/* Memory of one stream that the codec reaches. */
+struct vidc_area {
+	void *buffer;
+	dma_addr_t addr;
+	size_t size;
+	void *start;		/* aligned for the codec */
+	u32 base;		/* offset of "start" from the firmware base */
+};
+
 struct vidc_session {
+	struct list_head node;	/* empty: not known to the firmware */
 	struct vidc_layout layout;
 	struct vidc_enc_params params;
-	const struct firmware *fw;
-	void *buffer;
-	void *fw_buffer;
-	dma_addr_t dma_addr;
-	dma_addr_t fw_addr;
-	size_t alloc_size;
-	u32 dec_luma_max, dec_chroma_max, dec_mv_max, dec_guard;
-	u32 dec_width, dec_height, dec_slots;
-	u32 stream_dirty;	/* bytes of the stream buffer that may be non-zero */
+	struct vidc_area work;
+	struct vidc_area dpb;	/* decoder: tiled pictures and a guard against overruns */
+	u32 dpb_guard;
+	size_t header_size;	/* encoder: SPS and PPS */
+	u32 stream_size;	/* decoder: room for one access unit */
+	u32 stream_dirty;	/* bytes of it that may be non-zero */
 	u32 dec_hold;		/* DPB slots the next command must not release */
-	bool powered;
-	bool pixel_cache;
+	bool bitrate_changed;	/* the last picture carried a new bit rate */
 };
+
+/* CPU address of an encoder buffer from its offset in the layout. */
+static void *vidc_work(const struct vidc_session *session, u32 offset)
+{
+	return session->work.start + (offset - session->work.base);
+}
+
+/* CPU address of a decoder buffer, and what the codec's registers take. */
+static void *vidc_dec_work(const struct vidc_session *session, u32 offset)
+{
+	return session->work.start + offset;
+}
+
+static u32 vidc_dec_address(const struct vidc_session *session, u32 offset)
+{
+	return (session->work.base + offset) >> 11;
+}
 
 struct vidc_ctx;
 
@@ -398,6 +492,7 @@ struct vidc_dec_info {
 	u32 chroma_size;
 	u32 mv_size;
 	u32 crop_left, crop_right, crop_top, crop_bottom;
+	bool interlaced;
 };
 
 /* GPU and display importers need 32/64-byte aligned pitches. */
@@ -415,20 +510,18 @@ static u32 vidc_decoder_plane_size(u32 width, u32 height)
 static bool vidc_decoder_geometry(u32 width, u32 height)
 {
 	return IS_ALIGNED(width, 16) && IS_ALIGNED(height, 16) &&
-	       width >= VIDC_MIN_WIDTH && width <= VIDC_DEC_MAX_WIDTH &&
-	       height >= VIDC_MIN_HEIGHT && height <= VIDC_DEC_MAX_HEIGHT;
-}
-
-static bool vidc_dec_has_crop(const struct vidc_dec_info *info)
-{
-	return info->crop_left || info->crop_right || info->crop_top || info->crop_bottom;
+	       width >= VIDC_DEC_MIN_SIZE && width <= VIDC_MAX_WIDTH &&
+	       height >= VIDC_DEC_MIN_SIZE && height <= VIDC_MAX_HEIGHT &&
+	       width / 16 * (height / 16) <= VIDC_MAX_MBS;
 }
 
 struct vidc_dec_result {
 	u32 decoded_y, decoded_c;
 	u32 display_y, display_c;
 	u32 display_status, decode_status;
-	u32 type, consumed, tag;
+	u32 type, consumed;
+	u32 error;	/* if the input is refused */
+	bool more;	/* the second field of the picture has yet to come */
 };
 
 /*
@@ -445,20 +538,29 @@ struct msm8960_vidc {
 	struct video_device *dec_vdev;
 	struct v4l2_m2m_dev *m2m_dev;
 	struct mutex video_lock;
-	struct vidc_ctx *owner;
+	/* The firmware runs or sleeps while this has entries. */
+	struct list_head sessions;
 	bool removing;
 	void __iomem *base;
+	const struct firmware *image;
+	/*
+	 * The running firmware and its global context. This is allocated
+	 * first, so every other buffer of this device gets an address above it.
+	 */
+	void *fw;
+	dma_addr_t fw_addr;
+	u32 sequence;		/* number of the last channel command */
+	bool pixel_cache;
 	struct clk *core_clk;
 	struct mutex lock;
 	struct completion response;
 	u32 cmd;
 	u32 args[4];
+	u32 returned_instance;
 	int response_error;
 	int irq;
-	bool irq_enabled;
-	bool system_sleep;
-	u8 header[SZ_4K];
-	size_t header_size;
+	bool irq_enabled;	/* together with the RISC */
+	bool asleep;		/* the streams wait in memory for the firmware's wakeup */
 };
 
 static void vidc_dump(struct msm8960_vidc *vidc, const char *stage)
@@ -517,20 +619,45 @@ static irqreturn_t vidc_irq_thread(int irq, void *data)
 	for (i = 0; i < ARRAY_SIZE(vidc->args); i++)
 		vidc->args[i] = readl(vidc->base + VIDC_RISC2HOST_ARG(i));
 	/*
-	 * Consume the returned instance ID too, or firmware waits before
+	 * The first argument only names the command channel here, not the
+	 * stream. Consume the returned instance ID, or firmware waits before
 	 * posting the next result.
 	 */
 	if (cmd == VIDC_RET_SEQ_DONE || cmd == VIDC_RET_FRAME_DONE ||
-	    cmd == VIDC_RET_INIT_BUFFERS)
+	    cmd == VIDC_RET_INIT_BUFFERS || cmd == VIDC_RET_ERROR) {
+		vidc->returned_instance = readl(vidc->base + VIDC_RETURNED_INST_ID);
 		writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_RETURNED_INST_ID);
+	}
 	writel(0, vidc->base + VIDC_RISC2HOST_CMD);
 	writel(0, vidc->base + VIDC_INTERRUPT);
 	complete(&vidc->response);
 	return IRQ_HANDLED;
 }
 
+static bool vidc_is_input_error(u32 status)
+{
+	return status == VIDC_ERR_PROFILE || status == VIDC_ERR_RESOLUTION ||
+	       status == VIDC_ERR_HEADER_NOT_FOUND || status == VIDC_ERR_NO_SYNC_POINT ||
+	       (status >= VIDC_ERR_STREAM_EXHAUSTED && status <= VIDC_ERR_BITPLANE &&
+		status != VIDC_ERR_DMA_NOT_COMPLETE) ||
+	       (status >= VIDC_ERR_RESOLUTION_MISMATCH && status <= VIDC_ERR_NO_FRAME_DATA) ||
+	       (status >= VIDC_ERR_NALU_HEADER && status <= VIDC_ERR_NON_IDR);
+}
+
+static bool vidc_is_warning(u32 status)
+{
+	return (status >= VIDC_WARN_FLUSHED && status <= VIDC_WARN_NO_METADATA) ||
+	       (status >= VIDC_WARN_NOT_DEBLOCKED && status <= VIDC_WARN_MISSING_MB);
+}
+
+/*
+ * -ENODATA: this input is unusable, but the stream goes on. A set
+ * response_error means that the firmware is lost, and all streams with it.
+ */
 static int vidc_wait(struct msm8960_vidc *vidc, u32 expected)
 {
+	u32 status;
+
 	if (READ_ONCE(vidc->response_error))
 		return READ_ONCE(vidc->response_error);
 
@@ -540,31 +667,52 @@ static int vidc_wait(struct msm8960_vidc *vidc, u32 expected)
 		dev_err(vidc->dev, "Timed out waiting for firmware response %u\n",
 			expected);
 		vidc_dump(vidc, "mailbox timeout");
+		vidc->response_error = -ETIMEDOUT;
 		return -ETIMEDOUT;
 	}
 	if (vidc->response_error)
 		return vidc->response_error;
 
-	/*
-	 * Downstream continues after these per-input errors: IFRAME_EXPECTED
-	 * arrives as a frame response, BITSTREAM_ERR as an error response.
-	 */
-	if (expected == VIDC_RET_FRAME_DONE) {
-		u32 status = vidc->args[1] & 0xffff;
-
-		if ((vidc->cmd == VIDC_RET_FRAME_DONE &&
-		     status == VIDC_ERR_SYNC_POINT_NOT_RECEIVED) ||
-		    (vidc->cmd == VIDC_RET_ERROR &&
-		     status == VIDC_ERR_NON_FRAME_DATA_RECEIVED))
-			return -ENODATA;
+	status = vidc->args[1] & 0xffff;
+	if (vidc_is_warning(status)) {
+		dev_dbg(vidc->dev, "Firmware warning %u\n", status);
+		status = 0;
 	}
-	if (vidc->cmd != expected || (vidc->args[1] & 0xffff)) {
+	/* These arrive as the expected response or as an error response. */
+	if ((expected == VIDC_RET_FRAME_DONE || expected == VIDC_RET_SEQ_DONE) &&
+	    (vidc->cmd == expected || vidc->cmd == VIDC_RET_ERROR) &&
+	    vidc_is_input_error(status)) {
+		dev_dbg(vidc->dev, "Firmware rejects an input: %u\n", status);
+		return -ENODATA;
+	}
+	if (vidc->cmd != expected || status) {
 		dev_err(vidc->dev, "Unexpected firmware response %u (expected %u): %#x %#x %#x %#x\n",
 			vidc->cmd, expected, vidc->args[0], vidc->args[1],
 			vidc->args[2], vidc->args[3]);
 		return -EIO;
 	}
 	return 0;
+}
+
+/*
+ * The firmware is used only between these two, which may nest; the caller
+ * holds the device lock. A moment after the last use it is put to sleep and
+ * the codec is switched off, for a paused video would drain the battery.
+ */
+static int vidc_power_get(struct msm8960_vidc *vidc)
+{
+	int ret = pm_runtime_resume_and_get(vidc->dev);
+
+	if (ret) {
+		dev_err(vidc->dev, "Cannot switch the codec on: %d\n", ret);
+		vidc->response_error = ret;
+	}
+	return ret;
+}
+
+static void vidc_power_put(struct msm8960_vidc *vidc)
+{
+	pm_runtime_put_autosuspend(vidc->dev);
 }
 
 static int vidc_axi_halt(struct msm8960_vidc *vidc)
@@ -575,6 +723,15 @@ static int vidc_axi_halt(struct msm8960_vidc *vidc)
 	return readl_poll_timeout(vidc->base + VIDC_AXI_STATUS, status,
 				 (status & VIDC_AXI_HALT_ACK) == VIDC_AXI_HALT_ACK,
 				 10, 100000);
+}
+
+static int vidc_check_instance(struct msm8960_vidc *vidc, u32 instance)
+{
+	if (vidc->returned_instance == instance)
+		return 0;
+	dev_err(vidc->dev, "Firmware answers for stream %#x instead of %#x\n",
+		vidc->returned_instance, instance);
+	return -EIO;
 }
 
 static int vidc_command(struct msm8960_vidc *vidc, u32 cmd, u32 expected,
@@ -589,6 +746,7 @@ static int vidc_command(struct msm8960_vidc *vidc, u32 cmd, u32 expected,
 				 !value, 10, 100000);
 	if (ret) {
 		vidc_dump(vidc, "host mailbox busy");
+		vidc->response_error = ret;
 		return ret;
 	}
 
@@ -622,9 +780,9 @@ static int vidc_pixel_cache_halt(struct msm8960_vidc *vidc)
 				 value & VIDC_PCACHE_IDLE, 10, 100000);
 }
 
-static void vidc_set_vop_time(void *fw_buffer, u16 delta)
+static void vidc_set_vop_time(struct vidc_session *session, u16 delta)
 {
-	__le32 *shared = fw_buffer + VIDC_ENC_SHARED_OFFSET;
+	__le32 *shared = vidc_work(session, session->layout.shared);
 	u32 timing = VIDC_VOP_TIMING_ENABLE |
 		     (VIDC_TIME_RESOLUTION << 16) | delta;
 
@@ -648,8 +806,7 @@ static int vidc_encoder_header(struct msm8960_vidc *vidc, u32 instance,
 		VIDC_ENC_PRED, VIDC_ENC_NBOR, VIDC_ENC_MBINFO,
 	};
 	const u32 work_offsets[] = { l->mv, l->colzero, l->md, l->pred, l->nbor, l->mbinfo };
-	void *fw_buffer = session->fw_buffer;
-	__le32 *shared = fw_buffer + VIDC_ENC_SHARED_OFFSET;
+	__le32 *shared = vidc_work(session, l->shared);
 	u32 size, level = max(params->level, params->frame_rc ? max(l->level, 30U) : l->level);
 	u32 qp_i = params->frame_rc ? max(params->qp_i, 1U) : params->qp_i;
 	unsigned int i;
@@ -693,7 +850,7 @@ static int vidc_encoder_header(struct msm8960_vidc *vidc, u32 instance,
 	shared[VIDC_SHARED_PB_QP / sizeof(*shared)] =
 		cpu_to_le32(params->frame_rc ? 0 : (params->qp_p << 6) | params->qp_p);
 	/* Downstream supplies VOP timing even for fixed-QP H.264 sessions. */
-	vidc_set_vop_time(fw_buffer, 0);
+	vidc_set_vop_time(session, 0);
 
 	/* Four distinct tiled recon surfaces. Both DRAM bases are identical. */
 	for (i = 0; i < ARRAY_SIZE(luma_regs); i++) {
@@ -707,24 +864,21 @@ static int vidc_encoder_header(struct msm8960_vidc *vidc, u32 instance,
 	reinit_completion(&vidc->response);
 	writel(0, vidc->base + VIDC_RISC2HOST_CMD);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_CH0_INST_ID);
-	writel(VIDC_ENC_STREAM_OFFSET >> 11, vidc->base + VIDC_CH0_STREAM);
-	writel(SZ_4K, vidc->base + VIDC_CH0_STREAM_SIZE);
-	writel(VIDC_ENC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
-	writel(1, vidc->base + VIDC_CH0_CMD_SEQ);
+	writel(l->header >> 11, vidc->base + VIDC_CH0_STREAM);
+	writel(VIDC_ENC_HEADER_MAX, vidc->base + VIDC_CH0_STREAM_SIZE);
+	writel(l->shared, vidc->base + VIDC_CH0_SHARED);
+	writel(++vidc->sequence, vidc->base + VIDC_CH0_CMD_SEQ);
 	/* writel orders the shared-memory setup before the channel command. */
 	writel(VIDC_ENC_SEQ_HEADER | instance, vidc->base + VIDC_CH0_INST_ID);
-	ret = vidc_wait(vidc, VIDC_RET_SEQ_DONE);
+	ret = vidc_wait(vidc, VIDC_RET_SEQ_DONE) ?: vidc_check_instance(vidc, instance);
 	if (ret)
 		return ret;
-	if (vidc->args[0] != instance)
-		return -EIO;
 	size = readl(vidc->base + VIDC_ENC_HEADER_SIZE);
-	if (!size || size > sizeof(vidc->header)) {
+	if (!size || size > VIDC_ENC_HEADER_MAX) {
 		dev_err(vidc->dev, "Invalid sequence header size %u\n", size);
 		return -EOVERFLOW;
 	}
-	memcpy(vidc->header, fw_buffer + VIDC_ENC_STREAM_OFFSET, size);
-	vidc->header_size = size;
+	session->header_size = size;
 	return 0;
 }
 
@@ -733,16 +887,25 @@ static int vidc_encode_picture(struct msm8960_vidc *vidc, u32 instance,
 			       struct vidc_picture *picture)
 {
 	const struct vidc_layout *l = &session->layout;
-	void *fw_buffer = session->fw_buffer;
-	dma_addr_t fw_addr = session->fw_addr;
+	__le32 *shared = vidc_work(session, l->shared);
+	dma_addr_t fw_addr = vidc->fw_addr;
 	u32 value, size, type, count, y_offset, c_offset;
-	u32 input_y = l->input_y;
-	u32 input_c = l->input_c;
+	u32 input_y = picture->input_y;
+	u32 input_c = picture->input_c;
 	u32 luma, chroma;
 	unsigned int i;
 	int ret;
 
-	vidc_set_vop_time(fw_buffer, picture->delta);
+	vidc_set_vop_time(session, picture->delta);
+	/* Set for one picture and taken back with the next one, as downstream does. */
+	if (picture->bitrate || session->bitrate_changed) {
+		if (picture->bitrate)
+			shared[VIDC_SHARED_NEW_BITRATE / sizeof(*shared)] =
+				cpu_to_le32(picture->bitrate);
+		shared[VIDC_SHARED_PARAM_CHANGE / sizeof(*shared)] =
+			cpu_to_le32(picture->bitrate ? VIDC_PARAM_CHANGE_BITRATE : 0);
+		session->bitrate_changed = picture->bitrate;
+	}
 	/*
 	 * With one reference and no B frames, use two recon surfaces and
 	 * cache slot 2 for linear input. Cache registers take full IOVAs, not
@@ -783,18 +946,13 @@ static int vidc_encode_picture(struct msm8960_vidc *vidc, u32 instance,
 	 */
 	writel(picture->index && picture->force_keyframe,
 	       vidc->base + VIDC_CH0_INTRA);
-	writel(VIDC_ENC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
+	writel(l->shared, vidc->base + VIDC_CH0_SHARED);
 	writel(0, vidc->base + VIDC_CH0_INPUT_CTRL);
-	writel(picture->index + 2, vidc->base + VIDC_CH0_CMD_SEQ);
+	writel(++vidc->sequence, vidc->base + VIDC_CH0_CMD_SEQ);
 	writel(VIDC_ENC_FRAME_DATA | instance, vidc->base + VIDC_CH0_INST_ID);
-	ret = vidc_wait(vidc, VIDC_RET_FRAME_DONE);
+	ret = vidc_wait(vidc, VIDC_RET_FRAME_DONE) ?: vidc_check_instance(vidc, instance);
 	if (ret)
 		return ret;
-	if (vidc->args[0] != instance) {
-		dev_err(vidc->dev, "FRAME_DONE instance %u does not match %u\n",
-			vidc->args[0], instance);
-		return -EIO;
-	}
 	size = readl(vidc->base + VIDC_ENC_HEADER_SIZE);
 	type = readl(vidc->base + VIDC_ENC_FRAME_TYPE);
 	count = readl(vidc->base + VIDC_ENC_PICTURE_COUNT);
@@ -816,25 +974,24 @@ static int vidc_encode_picture(struct msm8960_vidc *vidc, u32 instance,
 	return 0;
 }
 
-static int vidc_open_channel(struct msm8960_vidc *vidc, u32 *id)
+/* "context" is zeroed memory for the firmware, as an offset from its base. */
+static int vidc_open_channel(struct msm8960_vidc *vidc, bool decoder, u32 context, u32 *id)
 {
 	u32 instance;
 	int ret;
 
-	/*
-	 * Place the encoder context after the 1 MiB firmware region. OPEN_CH
-	 * takes a 2 KiB offset and a byte size, without shared command
-	 * memory.
-	 */
+	/* OPEN_CH takes a 2 KiB offset and a byte size, without shared command memory. */
 	ret = vidc_command(vidc, VIDC_CMD_OPEN_CH, VIDC_RET_OPEN_CH,
-			   VIDC_CODEC_H264_ENCODE | VIDC_CONTEXT_INITIALIZED,
-			   VIDC_ENC_PCACHE_ENABLE, VIDC_FW_SIZE >> 11,
-			   VIDC_ENC_CONTEXT_SIZE);
+			   (decoder ? VIDC_CODEC_H264_DECODE : VIDC_CODEC_H264_ENCODE) |
+			   VIDC_CONTEXT_INITIALIZED,
+			   decoder ? VIDC_DEC_PCACHE_DISABLE : VIDC_ENC_PCACHE_ENABLE,
+			   context >> 11,
+			   decoder ? VIDC_DEC_CONTEXT_SIZE : VIDC_ENC_CONTEXT_SIZE);
 	if (ret)
 		return ret;
 	instance = vidc->args[0];
 	if (instance >= VIDC_INVALID_INST_ID) {
-		dev_err(vidc->dev, "Invalid encoder instance ID %#x\n", instance);
+		dev_err(vidc->dev, "Invalid instance ID %#x\n", instance);
 		return -EIO;
 	}
 	*id = instance;
@@ -843,33 +1000,67 @@ static int vidc_open_channel(struct msm8960_vidc *vidc, u32 *id)
 
 static int vidc_close_channel(struct msm8960_vidc *vidc, u32 instance)
 {
-	int ret;
+	int ret = vidc_power_get(vidc);
 
-	ret = vidc_command(vidc, VIDC_CMD_CLOSE_CH, VIDC_RET_CLOSE_CH,
-			   instance, 0, 0, 0);
 	if (ret)
 		return ret;
-	if (vidc->args[0] != instance) {
-		dev_err(vidc->dev, "CLOSE_CH returned instance %u, expected %u\n",
-			vidc->args[0], instance);
-		return -EIO;
+	ret = vidc_command(vidc, VIDC_CMD_CLOSE_CH, VIDC_RET_CLOSE_CH, instance, 0, 0, 0);
+	vidc_power_put(vidc);
+	return ret;
+}
+
+static void vidc_area_free(struct msm8960_vidc *vidc, struct vidc_area *area)
+{
+	if (area->buffer)
+		dma_free_coherent(vidc->dev, area->size, area->buffer, area->addr);
+	*area = (struct vidc_area) { };
+}
+
+static int vidc_area_alloc(struct msm8960_vidc *vidc, struct vidc_area *area, size_t size)
+{
+	size_t offset;
+
+	area->size = size + SZ_8K;
+	area->buffer = dma_alloc_coherent(vidc->dev, area->size, &area->addr, GFP_KERNEL);
+	if (!area->buffer)
+		return -ENOMEM;
+	if (area->addr < vidc->fw_addr ||
+	    area->addr + area->size - vidc->fw_addr > VIDC_ADDRESS_RANGE) {
+		dev_err(vidc->dev, "Buffers at %pad are out of reach\n", &area->addr);
+		vidc_area_free(vidc, area);
+		return -ENOMEM;
 	}
+	offset = ALIGN(area->addr, SZ_8K) - area->addr;
+	area->start = area->buffer + offset;
+	area->base = area->addr + offset - vidc->fw_addr;
 	return 0;
+}
+
+/*
+ * Firmware needs zero padding after each access unit. Clear only what the
+ * previous one left there: the memory is uncached.
+ */
+static void vidc_decoder_load(struct vidc_session *session, const u8 *data, u32 size)
+{
+	u8 *stream = vidc_dec_work(session, VIDC_DEC_STREAM_OFFSET);
+
+	memcpy(stream, data, size);
+	if (session->stream_dirty > size)
+		memset(stream + size, 0, session->stream_dirty - size);
+	session->stream_dirty = size;
 }
 
 static int vidc_decoder_parse(struct msm8960_vidc *vidc, u32 instance,
 			      struct vidc_session *session, const u8 *data, u32 size,
 			      struct vidc_dec_info *info)
 {
-	__le32 *shared = session->fw_buffer + VIDC_DEC_SHARED_OFFSET;
-	u32 width, height, dpb, consumed, display, decode, luma, chroma;
+	__le32 *shared = vidc_dec_work(session, VIDC_DEC_SHARED_OFFSET);
+	u32 width, height, dpb, consumed, display, decode, luma, chroma, status;
 	int ret;
 
-	if (!data || !size || size > VIDC_DEC_STREAM_SIZE)
+	if (!data || !size || size > session->stream_size)
 		return -EINVAL;
-	memset(session->fw_buffer + VIDC_DEC_STREAM_OFFSET, 0, VIDC_DEC_STREAM_SIZE);
-	memcpy(session->fw_buffer + VIDC_DEC_STREAM_OFFSET, data, size);
-	session->stream_dirty = size;
+	vidc_decoder_load(session, data, size);
 	/*
 	 * Downstream defaults: black concealment, inter-slice MB copy, intra-
 	 * slice colour concealment and recovery-point SEI. No metadata.
@@ -884,17 +1075,22 @@ static int vidc_decoder_parse(struct msm8960_vidc *vidc, u32 instance,
 	reinit_completion(&vidc->response);
 	writel(0, vidc->base + VIDC_RISC2HOST_CMD);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_CH0_INST_ID);
-	writel(VIDC_DEC_STREAM_OFFSET >> 11, vidc->base + VIDC_CH0_STREAM);
+	writel(vidc_dec_address(session, VIDC_DEC_STREAM_OFFSET), vidc->base + VIDC_CH0_STREAM);
 	writel(size, vidc->base + VIDC_DEC_CH0_STREAM_SIZE);
-	writel(VIDC_DEC_DESC_OFFSET >> 11, vidc->base + VIDC_DEC_CH0_DESC);
-	writel(VIDC_DEC_STREAM_SIZE, vidc->base + VIDC_DEC_CH0_CPB_SIZE);
+	writel(vidc_dec_address(session, VIDC_DEC_DESC_OFFSET), vidc->base + VIDC_DEC_CH0_DESC);
+	writel(session->stream_size, vidc->base + VIDC_DEC_CH0_CPB_SIZE);
 	writel(VIDC_DEC_DESC_SIZE, vidc->base + VIDC_DEC_CH0_DESC_SIZE);
-	writel(VIDC_DEC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
+	writel(session->work.base + VIDC_DEC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
 	writel(0, vidc->base + VIDC_CH0_INPUT_CTRL);
-	writel(1, vidc->base + VIDC_CH0_CMD_SEQ);
+	writel(++vidc->sequence, vidc->base + VIDC_CH0_CMD_SEQ);
 	/* Header parsing only: no DPB addresses or frame command are issued. */
 	writel(VIDC_DEC_SEQ_HEADER | instance, vidc->base + VIDC_CH0_INST_ID);
 	ret = vidc_wait(vidc, VIDC_RET_SEQ_DONE);
+	status = vidc->args[1] & 0xffff;
+	/* That is not about this input: the codec cannot do such a stream. */
+	if (ret == -ENODATA &&
+	    (status == VIDC_ERR_PROFILE || status == VIDC_ERR_RESOLUTION))
+		ret = -EOPNOTSUPP;
 
 	width = readl(vidc->base + VIDC_DEC_WIDTH);
 	height = readl(vidc->base + VIDC_DEC_HEIGHT);
@@ -904,23 +1100,14 @@ static int vidc_decoder_parse(struct msm8960_vidc *vidc, u32 instance,
 	decode = readl(vidc->base + VIDC_DEC_DECODE_STATUS);
 	luma = le32_to_cpu(shared[VIDC_SHARED_DEC_LUMA_SIZE / sizeof(*shared)]);
 	chroma = le32_to_cpu(shared[VIDC_SHARED_DEC_CHROMA_SIZE / sizeof(*shared)]);
+	ret = ret ?: vidc_check_instance(vidc, instance);
 	if (ret)
 		return ret;
-	if (vidc->args[0] != instance)
-		return -EIO;
 	if (!vidc_decoder_geometry(width, height) ||
-	    width > session->dec_width || height > session->dec_height ||
-	    !dpb || dpb > VIDC_DEC_MAX_DPB || consumed > size ||
-	    (display & BIT(3)) || (decode & BIT(3))) {
-		dev_err(vidc->dev,
-			"Unexpected H.264 decoder sequence result: reserved %ux%u, %u slots\n",
-			session->dec_width, session->dec_height, session->dec_slots);
-		return -EIO;
-	}
-	if (dpb > session->dec_slots) {
-		dev_err(vidc->dev, "Decoder needs %u DPBs but only %u are reserved\n",
-			dpb, session->dec_slots);
-		return -EOVERFLOW;
+	    !dpb || dpb > VIDC_DEC_MAX_DPB || consumed > size) {
+		dev_err(vidc->dev, "Unsupported H.264 stream: %ux%u, %u pictures, header %u of %u\n",
+			width, height, dpb, consumed, size);
+		return -EOPNOTSUPP;
 	}
 	*info = (struct vidc_dec_info) { };
 	if (display & BIT(6)) {
@@ -942,7 +1129,8 @@ static int vidc_decoder_parse(struct msm8960_vidc *vidc, u32 instance,
 	info->width = width;
 	info->height = height;
 	info->header_consumed = consumed;
-	info->dpb_count = dpb;
+	info->dpb_count = min(dpb + VIDC_DEC_EXTRA_DPB, VIDC_DEC_MAX_DPB);
+	info->interlaced = (display | decode) & BIT(3);
 	info->luma_size = luma;
 	info->chroma_size = chroma;
 	info->mv_size = vidc_decoder_plane_size(width, height / 4);
@@ -950,48 +1138,57 @@ static int vidc_decoder_parse(struct msm8960_vidc *vidc, u32 instance,
 	return 0;
 }
 
+static u32 vidc_decoder_slot_size(const struct vidc_dec_info *info)
+{
+	return info->luma_size + info->chroma_size + info->mv_size;
+}
+
 static int vidc_decoder_buffers(struct msm8960_vidc *vidc, u32 instance,
 				struct vidc_session *session,
 				const struct vidc_dec_info *info)
 {
-	__le32 *shared = session->fw_buffer + VIDC_DEC_SHARED_OFFSET;
-	u8 *guard = session->fw_buffer + session->dec_guard;
-	u32 cursor = VIDC_DEC_DPB_OFFSET;
+	__le32 *shared = vidc_dec_work(session, VIDC_DEC_SHARED_OFFSET);
+	size_t size = info->dpb_count * vidc_decoder_slot_size(info) + SZ_8K;
 	u32 luma, chroma, mv;
 	unsigned int i;
+	bool fresh = false;
+	u8 *guard;
 	int ret;
 
-	/* Use firmware plane sizes within the arena reserved for this session.
-	 * Downstream H.264 MV storage uses tiled(width, height / 4).
-	 */
-	if (!vidc_decoder_geometry(info->width, info->height) ||
-	    !info->dpb_count || info->dpb_count > VIDC_DEC_MAX_DPB ||
-	    !info->luma_size || info->luma_size > session->dec_luma_max ||
-	    !info->chroma_size || info->chroma_size > session->dec_chroma_max ||
-	    !info->mv_size || info->mv_size > session->dec_mv_max ||
-	    info->luma_size != vidc_decoder_plane_size(info->width, info->height) ||
-	    info->chroma_size != vidc_decoder_plane_size(info->width, info->height / 2) ||
-	    !IS_ALIGNED(info->luma_size, SZ_8K) ||
-	    !IS_ALIGNED(info->chroma_size, SZ_8K) || !IS_ALIGNED(info->mv_size, SZ_8K) ||
-	    cursor + info->dpb_count * (info->luma_size + info->chroma_size + info->mv_size) >
-	    session->dec_guard) {
-		dev_err(vidc->dev, "Decoder DPB requirements exceed session arena\n");
-		return -EOVERFLOW;
+	/* Downstream H.264 MV storage uses tiled(width, height / 4). */
+	if (info->luma_size != vidc_decoder_plane_size(info->width, info->height) ||
+	    info->chroma_size != vidc_decoder_plane_size(info->width, info->height / 2)) {
+		dev_err(vidc->dev, "Unexpected decoder picture size %u/%u for %ux%u\n",
+			info->luma_size, info->chroma_size, info->width, info->height);
+		return -EOPNOTSUPP;
 	}
-
+	/* A seek finds its memory here. */
+	if (session->dpb.size < size + SZ_8K) {
+		vidc_area_free(vidc, &session->dpb);
+		ret = vidc_area_alloc(vidc, &session->dpb, size);
+		if (ret)
+			return ret;
+		fresh = true;
+	}
+	session->dpb_guard = size - SZ_8K;
+	guard = session->dpb.start + session->dpb_guard;
 	memset(guard, 0xa5, SZ_8K);
-	writel(VIDC_DEC_VERT_NBOR_OFFSET >> 11, vidc->base + VIDC_DEC_VERT_NBOR);
-	writel(VIDC_DEC_NBOR_IP_OFFSET >> 11, vidc->base + VIDC_DEC_NBOR_IP);
+	writel(vidc_dec_address(session, VIDC_DEC_VERT_NBOR_OFFSET),
+	       vidc->base + VIDC_DEC_VERT_NBOR);
+	writel(vidc_dec_address(session, VIDC_DEC_NBOR_IP_OFFSET),
+	       vidc->base + VIDC_DEC_NBOR_IP);
 	for (i = 0; i < info->dpb_count; i++) {
-		luma = cursor;
+		luma = i * vidc_decoder_slot_size(info);
 		chroma = luma + info->luma_size;
 		mv = chroma + info->chroma_size;
-		cursor = mv + info->mv_size;
-		memset(session->fw_buffer + luma, 16, info->luma_size);
-		memset(session->fw_buffer + chroma, 128, info->chroma_size);
-		writel(luma >> 11, vidc->base + VIDC_DEC_LUMA(i));
-		writel(chroma >> 11, vidc->base + VIDC_DEC_CHROMA(i));
-		writel(mv >> 11, vidc->base + VIDC_DEC_MV(i));
+		/* Black where a broken stream refers to pictures it does not have. */
+		if (fresh) {
+			memset(session->dpb.start + luma, 16, info->luma_size);
+			memset(session->dpb.start + chroma, 128, info->chroma_size);
+		}
+		writel((session->dpb.base + luma) >> 11, vidc->base + VIDC_DEC_LUMA(i));
+		writel((session->dpb.base + chroma) >> 11, vidc->base + VIDC_DEC_CHROMA(i));
+		writel((session->dpb.base + mv) >> 11, vidc->base + VIDC_DEC_MV(i));
 	}
 	shared[VIDC_SHARED_DEC_ALLOC_LUMA / sizeof(*shared)] =
 		cpu_to_le32(info->luma_size);
@@ -1003,64 +1200,50 @@ static int vidc_decoder_buffers(struct msm8960_vidc *vidc, u32 instance,
 	reinit_completion(&vidc->response);
 	writel(0, vidc->base + VIDC_RISC2HOST_CMD);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_CH0_INST_ID);
-	writel(VIDC_DEC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
+	writel(session->work.base + VIDC_DEC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
 	/* The existing hardware demux remains enabled, matching downstream. */
 	writel(info->dpb_count, vidc->base + VIDC_CH0_INPUT_CTRL);
-	writel(2, vidc->base + VIDC_CH0_CMD_SEQ);
+	writel(++vidc->sequence, vidc->base + VIDC_CH0_CMD_SEQ);
 	writel(VIDC_DEC_INIT_BUFFERS | instance, vidc->base + VIDC_CH0_INST_ID);
 	ret = vidc_wait(vidc, VIDC_RET_INIT_BUFFERS);
 	if (memchr_inv(guard, 0xa5, SZ_8K)) {
 		dev_err(vidc->dev, "Decoder DMA guard was overwritten\n");
 		return ret ? ret : -EOVERFLOW;
 	}
-	if (ret)
-		return ret;
-	if (vidc->args[0] != instance)
-		return -EIO;
-	return 0;
+	return ret ?: vidc_check_instance(vidc, instance);
 }
 
 static int vidc_decoder_submit(struct msm8960_vidc *vidc, u32 instance,
 			       struct vidc_session *session,
 			       const struct vidc_dec_info *info, const u8 *data,
-			       u32 size, u32 sequence, u32 tag, bool draining,
+			       u32 size, bool draining,
 			       struct vidc_dec_result *result)
 {
-	__le32 *shared = session->fw_buffer + VIDC_DEC_SHARED_OFFSET;
+	__le32 *shared = vidc_dec_work(session, VIDC_DEC_SHARED_OFFSET);
 	u32 command = draining ? VIDC_DEC_LAST_FRAME : VIDC_DEC_FRAME_DATA;
 	int ret;
 
 	memset(result, 0, sizeof(*result));
-	if (!info->dpb_count || info->dpb_count > VIDC_DEC_MAX_DPB ||
-	    (draining ? data || size : !data || !size || size > VIDC_DEC_STREAM_SIZE))
+	if (draining ? data || size : !data || !size || size > session->stream_size)
 		return -EINVAL;
 	if (!draining) {
-		/*
-		 * Firmware needs zero padding after each access unit. Clear
-		 * only the previous unit, avoiding a full 512 KiB uncached
-		 * write.
-		 */
-		if (session->stream_dirty > size)
-			memset(session->fw_buffer + VIDC_DEC_STREAM_OFFSET + size, 0,
-			       session->stream_dirty - size);
-		memcpy(session->fw_buffer + VIDC_DEC_STREAM_OFFSET, data, size);
-		session->stream_dirty = size;
+		vidc_decoder_load(session, data, size);
 		shared[VIDC_SHARED_DEC_START_BYTE / sizeof(*shared)] = 0;
-		shared[VIDC_SHARED_DEC_SET_TAG / sizeof(*shared)] = cpu_to_le32(tag);
 	}
 	reinit_completion(&vidc->response);
 	writel(0, vidc->base + VIDC_RISC2HOST_CMD);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_CH0_INST_ID);
-	writel(draining ? 0 : VIDC_DEC_STREAM_OFFSET >> 11, vidc->base + VIDC_CH0_STREAM);
+	writel(draining ? 0 : vidc_dec_address(session, VIDC_DEC_STREAM_OFFSET),
+	       vidc->base + VIDC_CH0_STREAM);
 	writel(size, vidc->base + VIDC_DEC_CH0_STREAM_SIZE);
-	writel(draining ? 0 : VIDC_DEC_STREAM_SIZE, vidc->base + VIDC_DEC_CH0_CPB_SIZE);
-	writel(VIDC_DEC_DESC_OFFSET >> 11, vidc->base + VIDC_DEC_CH0_DESC);
+	writel(draining ? 0 : session->stream_size, vidc->base + VIDC_DEC_CH0_CPB_SIZE);
+	writel(vidc_dec_address(session, VIDC_DEC_DESC_OFFSET), vidc->base + VIDC_DEC_CH0_DESC);
 	writel(VIDC_DEC_DESC_SIZE, vidc->base + VIDC_DEC_CH0_DESC_SIZE);
 	writel(GENMASK(info->dpb_count - 1, 0) & ~session->dec_hold,
 	       vidc->base + VIDC_DEC_CH0_RELEASE);
-	writel(VIDC_DEC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
+	writel(session->work.base + VIDC_DEC_SHARED_OFFSET, vidc->base + VIDC_CH0_SHARED);
 	writel(info->dpb_count, vidc->base + VIDC_CH0_INPUT_CTRL);
-	writel(sequence, vidc->base + VIDC_CH0_CMD_SEQ);
+	writel(++vidc->sequence, vidc->base + VIDC_CH0_CMD_SEQ);
 	writel(command | instance, vidc->base + VIDC_CH0_INST_ID);
 	ret = vidc_wait(vidc, VIDC_RET_FRAME_DONE);
 	result->decoded_y = readl(vidc->base + VIDC_DEC_DECODE_Y);
@@ -1071,42 +1254,48 @@ static int vidc_decoder_submit(struct msm8960_vidc *vidc, u32 instance,
 	result->decode_status = readl(vidc->base + VIDC_DEC_DECODE_STATUS);
 	result->type = readl(vidc->base + VIDC_DEC_FRAME_TYPE);
 	result->consumed = readl(vidc->base + VIDC_DEC_CONSUMED);
-	result->tag = le32_to_cpu(shared[VIDC_SHARED_DEC_TOP_TAG / sizeof(*shared)]);
-	if (memchr_inv(session->fw_buffer + session->dec_guard, 0xa5, SZ_8K)) {
+	result->error = vidc->args[1] & 0xffff;
+	result->more = le32_to_cpu(shared[VIDC_SHARED_DEC_STATUS / sizeof(*shared)]) &
+		       VIDC_DEC_MORE_FIELD;
+	if (memchr_inv(session->dpb.start + session->dpb_guard, 0xa5, SZ_8K)) {
 		dev_err(vidc->dev, "Decoder command DMA guard was overwritten\n");
 		return ret ? ret : -EOVERFLOW;
 	}
+	ret = ret ?: vidc_check_instance(vidc, instance);
 	if (ret)
 		return ret;
-	if (vidc->args[0] != instance || (!draining && result->consumed > size))
-		return -EIO;
-	return 0;
+	return !draining && result->consumed > size ? -EIO : 0;
 }
 
 struct vidc_detile {
 	const struct vidc_dec_info *info;
 	const u8 *tiled;
 	u8 *linear;
-	u32 stride;
+	u32 stride, lines;	/* of the luma in linear memory */
 };
 
-struct vidc_detile_work {
-	struct work_struct work;
-	const struct vidc_detile *job;
-	unsigned int first, step;
-};
+/*
+ * Pictures lie in uncached memory, where the size of the loads counts: this
+ * is more than twice as fast as memcpy().
+ */
+static void vidc_detile_line(u8 *dst, const u8 *src)
+{
+	asm volatile(
+	"	.fpu	neon\n"
+	"	vldm	%1, {d0-d7}\n"
+	"	vstm	%0, {d0-d7}\n"
+	: : "r" (dst), "r" (src) : "memory");
+}
 
-/* Convert one row of 64x32 tiles. Output rows do not overlap. */
-static void vidc_detile_row(const struct vidc_detile *job, u32 plane, u32 y)
+/* Copy one row of 64x32 tiles. */
+static void vidc_detile_row(const struct vidc_detile *job, bool chroma, u32 y)
 {
 	const struct vidc_dec_info *info = job->info;
 	u32 cols = ALIGN(info->width, 128) / 64;
-	u32 height = info->height >> plane;
-	u32 rows = DIV_ROUND_UP(height, 32);
-	u32 tiled_offset = plane ? info->luma_size : 0;
-	u32 linear_offset = plane ? job->stride * info->height : 0;
-	u32 x, row, tile;
+	u32 rows = DIV_ROUND_UP(info->height >> chroma, 32);
+	u32 lines = min_t(u32, 32, (info->height >> chroma) - y * 32);
 	const u8 *src;
+	u32 x, line, tile;
 	u8 *dst;
 
 	for (x = 0; x < DIV_ROUND_UP(info->width, 64); x++) {
@@ -1115,72 +1304,35 @@ static void vidc_detile_row(const struct vidc_detile *job, u32 plane, u32 y)
 		/* A final unpaired tile row uses plain horizontal order. */
 		if ((rows & 1) && y == rows - 1)
 			tile = y * cols + x;
-		dst = job->linear + linear_offset + y * 32 * job->stride + x * 64;
-		src = job->tiled + tiled_offset + tile * 2048;
-		for (row = 0; row < min_t(u32, 32, height - y * 32); row++)
-			memcpy(dst + row * job->stride, src + row * 64,
-			       min_t(u32, 64, info->width - x * 64));
+		dst = job->linear + (chroma ? job->stride * job->lines : 0) +
+		      y * 32 * job->stride + x * 64;
+		src = job->tiled + (chroma ? info->luma_size : 0) + tile * 2048;
+		for (line = 0; line < lines; line++, dst += job->stride, src += 64) {
+			if (x * 64 + 64 <= info->width)
+				vidc_detile_line(dst, src);
+			else
+				memcpy(dst, src, info->width - x * 64);
+		}
 	}
 }
 
-/* Rows are numbered luma first, then chroma. */
-static void vidc_detile_units(const struct vidc_detile *job, unsigned int first,
-			      unsigned int step)
+static void vidc_decoder_to_nv12(const struct vidc_detile *job)
 {
-	u32 luma_rows = DIV_ROUND_UP(job->info->height, 32);
-	u32 units = luma_rows + DIV_ROUND_UP(job->info->height >> 1, 32);
-	u32 unit;
+	unsigned int plane;
+	u32 y;
 
-	for (unit = first; unit < units; unit += step) {
-		if (unit < luma_rows)
-			vidc_detile_row(job, 0, unit);
-		else
-			vidc_detile_row(job, 1, unit - luma_rows);
+	for (plane = 0; plane < 2; plane++) {
+		for (y = 0; y * 32 < job->info->height >> plane; y++) {
+			/* Row by row: this keeps others off the CPU. */
+			scoped_ksimd()
+				vidc_detile_row(job, plane, y);
+		}
 	}
 }
 
-static void vidc_detile_work_fn(struct work_struct *work)
+/* Reset the core and let the RISC run into this command, or none. */
+static int vidc_boot(struct msm8960_vidc *vidc, u32 cmd, u32 expected)
 {
-	struct vidc_detile_work *w = container_of(work, struct vidc_detile_work, work);
-
-	vidc_detile_units(w->job, w->first, w->step);
-}
-
-/* Uncached reads are slow; split large pictures across CPUs to overlap them. */
-static int vidc_decoder_to_nv12(const struct vidc_dec_info *info,
-				const u8 *tiled, u8 *linear, u32 stride)
-{
-	const struct vidc_detile job = {
-		.info = info, .tiled = tiled, .linear = linear, .stride = stride,
-	};
-	struct vidc_detile_work works[VIDC_DETILE_THREADS - 1];
-	unsigned int threads = 1, i;
-
-	if (!vidc_decoder_geometry(info->width, info->height) ||
-	    info->luma_size != vidc_decoder_plane_size(info->width, info->height) ||
-	    info->chroma_size != vidc_decoder_plane_size(info->width, info->height / 2))
-		return -EOPNOTSUPP;
-	if (info->height >= VIDC_DETILE_MIN_HEIGHT)
-		threads = clamp_t(unsigned int, num_online_cpus(), 1, VIDC_DETILE_THREADS);
-	for (i = 1; i < threads; i++) {
-		INIT_WORK_ONSTACK(&works[i - 1].work, vidc_detile_work_fn);
-		works[i - 1].job = &job;
-		works[i - 1].first = i;
-		works[i - 1].step = threads;
-		queue_work(vidc_wq, &works[i - 1].work);
-	}
-	vidc_detile_units(&job, 0, threads);
-	for (i = 1; i < threads; i++) {
-		flush_work(&works[i - 1].work);
-		destroy_work_on_stack(&works[i - 1].work);
-	}
-	return 0;
-}
-
-static int vidc_start(struct msm8960_vidc *vidc, dma_addr_t fw_addr,
-		      phys_addr_t expected_phys)
-{
-	phys_addr_t phys;
 	u32 value = readl(vidc->base + VIDC_SW_RESET);
 	int ret;
 
@@ -1195,8 +1347,8 @@ static int vidc_start(struct msm8960_vidc *vidc, dma_addr_t fw_addr,
 	writel(0, vidc->base + VIDC_SW_RESET);
 	writel(0x3fe, vidc->base + VIDC_SW_RESET);
 
-	writel(fw_addr, vidc->base + VIDC_DRAM_BASE_A);
-	writel(fw_addr, vidc->base + VIDC_DRAM_BASE_B);
+	writel(vidc->fw_addr, vidc->base + VIDC_DRAM_BASE_A);
+	writel(vidc->fw_addr, vidc->base + VIDC_DRAM_BASE_B);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_RETURNED_INST_ID);
 	writel(1, vidc->base + VIDC_AXI_READ_ORDER);
 	writel(1, vidc->base + VIDC_AXI_WRITE_ORDER);
@@ -1210,26 +1362,26 @@ static int vidc_start(struct msm8960_vidc *vidc, dma_addr_t fw_addr,
 	writel(0x808, vidc->base + VIDC_AXI_BURST);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_CH0_INST_ID);
 	writel(VIDC_INVALID_INST_ID, vidc->base + VIDC_CH1_INST_ID);
-	writel(0, vidc->base + VIDC_HOST2RISC_CMD);
+	writel(cmd, vidc->base + VIDC_HOST2RISC_CMD);
 	writel(0, vidc->base + VIDC_RISC2HOST_CMD);
 	writel(0, vidc->base + VIDC_INTERRUPT);
-	phys = iommu_iova_to_phys(iommu_get_domain_for_dev(vidc->dev), fw_addr);
-	if (phys != expected_phys) {
-		dev_err(vidc->dev, "Firmware translation changed from %pa\n",
-			&expected_phys);
-		return -EFAULT;
-	}
-	vidc->response_error = 0;
 	reinit_completion(&vidc->response);
 	enable_irq(vidc->irq);
 	vidc->irq_enabled = true;
 	/* writel orders the coherent firmware copy before releasing the RISC. */
 	writel(0x3ff, vidc->base + VIDC_SW_RESET);
 
-	ret = vidc_wait(vidc, VIDC_RET_FW_STATUS);
+	return vidc_wait(vidc, expected);
+}
+
+static int vidc_start(struct msm8960_vidc *vidc)
+{
+	int ret;
+
+	vidc->response_error = 0;
+	ret = vidc_boot(vidc, 0, VIDC_RET_FW_STATUS);
 	if (ret)
 		return ret;
-
 	ret = vidc_command(vidc, VIDC_CMD_SYS_INIT, VIDC_RET_SYS_INIT,
 			   VIDC_GLOBAL_CONTEXT_SIZE, 0, 0, 0);
 	if (ret)
@@ -1240,31 +1392,27 @@ static int vidc_start(struct msm8960_vidc *vidc, dma_addr_t fw_addr,
 	return 0;
 }
 
-static int vidc_set_core_rate(struct msm8960_vidc *vidc,
-			      const struct vidc_session *session)
+static void vidc_halt(struct msm8960_vidc *vidc)
 {
-	unsigned long rate;
-	u32 mbps;
-
-	mbps = DIV_ROUND_UP(session->layout.width, 16) *
-	       DIV_ROUND_UP(session->layout.height, 16) * session->params.fps;
-	/*
-	 * Downstream uses 48 MHz through 37900 MB/s, 133.33 MHz through
-	 * 108000 MB/s and 200 MHz for the 244800 MB/s 1080p tier.
-	 */
-	if (mbps <= VIDC_LOW_RATE_MAX_MBPS)
-		rate = 48000000;
-	else if (mbps <= VIDC_HD_RATE_MAX_MBPS)
-		rate = 133333333;
-	else
-		rate = 200000000;
-
-	return clk_set_rate(vidc->core_clk, rate);
+	/* Stop instruction fetch before draining AXI and freeing buffers. */
+	writel(0x3fe, vidc->base + VIDC_SW_RESET);
+	readl(vidc->base + VIDC_SW_RESET);
+	if (vidc->irq_enabled) {
+		disable_irq(vidc->irq);
+		vidc->irq_enabled = false;
+	}
+	if (vidc->pixel_cache && vidc_pixel_cache_halt(vidc))
+		dev_err(vidc->dev, "Pixel cache halt timed out\n");
+	if (vidc_axi_halt(vidc))
+		vidc_dump(vidc, "shutdown AXI halt timeout");
+	writel(0, vidc->base + VIDC_SW_RESET);
+	readl(vidc->base + VIDC_SW_RESET);
 }
 
 static int vidc_runtime_resume(struct device *dev)
 {
 	struct msm8960_vidc *vidc = dev_get_drvdata(dev);
+	int ret;
 
 	/*
 	 * genpd has enabled the clocks and released reset. Stop the RISC
@@ -1272,176 +1420,134 @@ static int vidc_runtime_resume(struct device *dev)
 	 */
 	writel(0, vidc->base + VIDC_SW_RESET);
 	readl(vidc->base + VIDC_SW_RESET);
+	if (!vidc->asleep)
+		return 0;
+
+	vidc->asleep = false;
+	ret = vidc_boot(vidc, VIDC_CMD_WAKEUP, VIDC_RET_WAKEUP);
+	if (ret) {
+		/* The codec is on, but the streams are lost. The next command says so. */
+		dev_err(dev, "The firmware does not wake up: %d\n", ret);
+		vidc->response_error = ret;
+	} else if (vidc->pixel_cache) {
+		vidc_pixel_cache_start(vidc);
+	}
 	return 0;
 }
 
 static int vidc_runtime_suspend(struct device *dev)
 {
 	struct msm8960_vidc *vidc = dev_get_drvdata(dev);
+	int ret;
 
-	/*
-	 * The owner must stop the RISC and synchronize the IRQ first. genpd
-	 * releases power after this callback.
-	 */
-	if (vidc->irq_enabled)
-		return -EBUSY;
+	/* genpd releases power after this callback. */
+	if (!vidc->irq_enabled)
+		return 0;
+
+	ret = vidc_command(vidc, VIDC_CMD_SLEEP, VIDC_RET_SLEEP, 0, 0, 0, 0);
+	if (ret) {
+		dev_err(dev, "The firmware does not go to sleep: %d\n", ret);
+		vidc->response_error = ret;
+	} else {
+		vidc->asleep = true;
+	}
+	vidc_halt(vidc);
 	return 0;
 }
 
+/*
+ * Streams stay open and go on afterwards. Usually the codec has been switched
+ * off by now; if not, let the running picture finish. The provider keeps the
+ * power on then, because its RPM requests need interrupts.
+ */
 static int vidc_pm_prepare(struct device *dev)
 {
 	struct msm8960_vidc *vidc = dev_get_drvdata(dev);
-	int ret;
 
-	if (!mutex_trylock(&vidc->lock))
-		return -EBUSY;
-	if (vidc->owner || READ_ONCE(vidc->removing)) {
-		mutex_unlock(&vidc->lock);
-		return -EBUSY;
-	}
-	vidc->system_sleep = true;
-	/*
-	 * Pin power before noirq: genpd resume needs an RPM acknowledgment
-	 * IRQ, which is disabled then. The provider keeps power on until
-	 * complete.
-	 */
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret)
-		vidc->system_sleep = false;
-	mutex_unlock(&vidc->lock);
-	return ret;
+	v4l2_m2m_suspend(vidc->m2m_dev);
+	return 0;
 }
 
 static void vidc_pm_complete(struct device *dev)
 {
 	struct msm8960_vidc *vidc = dev_get_drvdata(dev);
-	int ret;
 
-	mutex_lock(&vidc->lock);
-	if (vidc->system_sleep) {
-		ret = pm_runtime_put_sync_suspend(dev);
-		if (ret < 0)
-			dev_err(dev, "Cannot release sleep power reference: %d\n", ret);
-		vidc->system_sleep = false;
-	}
-	mutex_unlock(&vidc->lock);
+	v4l2_m2m_resume(vidc->m2m_dev);
 }
 
-static int vidc_session_begin(struct msm8960_vidc *vidc,
-			      struct vidc_session *session, bool decoder,
-			      const struct vidc_layout *layout,
-			      const struct vidc_enc_params *params)
+static void vidc_core_stop(struct msm8960_vidc *vidc)
 {
-	phys_addr_t fw_phys;
-	u32 dec_width, dec_height, dpb_size;
-	size_t offset;
-	int ret;
-
-	session->layout = *layout;
-	session->params = *params;
-	ret = vidc_set_core_rate(vidc, session);
-	if (ret)
-		return ret;
-
-	if (decoder) {
-		/* The DPB arena is sized for the largest picture of the session. */
-		dec_width = max_t(u32, ALIGN(layout->width, 16), VIDC_DEC_MIN_ARENA_WIDTH);
-		dec_height = max_t(u32, ALIGN(layout->height, 16), VIDC_DEFAULT_HEIGHT);
-		session->dec_width = dec_width;
-		session->dec_height = dec_height;
-		session->dec_luma_max = vidc_decoder_plane_size(dec_width, dec_height);
-		session->dec_chroma_max = vidc_decoder_plane_size(dec_width, dec_height / 2);
-		session->dec_mv_max = vidc_decoder_plane_size(dec_width, dec_height / 4);
-		dpb_size = session->dec_luma_max + session->dec_chroma_max + session->dec_mv_max;
-		session->dec_slots = clamp_t(u32, VIDC_DEC_DPB_BUDGET / dpb_size, 1,
-					     VIDC_DEC_MAX_DPB);
-		session->dec_guard = VIDC_DEC_DPB_OFFSET + session->dec_slots * dpb_size;
-		session->alloc_size = session->dec_guard + SZ_8K + VIDC_FW_ALIGN;
-	} else {
-		session->alloc_size = layout->end + VIDC_FW_ALIGN;
+	/* This wakes a sleeping firmware, but that is rare. */
+	if (!vidc_power_get(vidc)) {
+		vidc_halt(vidc);
+		vidc_power_put(vidc);
 	}
-
-	ret = request_firmware(&session->fw, VIDC_FIRMWARE, vidc->dev);
-	if (ret)
-		return dev_err_probe(vidc->dev, ret, "Cannot load %s\n", VIDC_FIRMWARE);
-	if (!session->fw->size || session->fw->size > VIDC_GLOBAL_CONTEXT_SIZE) {
-		dev_err(vidc->dev, "Firmware size is outside the global context\n");
-		return -EINVAL;
-	}
-
-	session->buffer = dma_alloc_coherent(vidc->dev, session->alloc_size,
-					     &session->dma_addr, GFP_KERNEL);
-	if (!session->buffer)
-		return -ENOMEM;
-	/* Keep IOVA zero unused and satisfy the codec's 128 KiB alignment. */
-	session->fw_addr = ALIGN(session->dma_addr + 1, VIDC_FW_ALIGN);
-	offset = session->fw_addr - session->dma_addr;
-	session->fw_buffer = session->buffer + offset;
-	memset(session->buffer, 0, session->alloc_size);
-	memcpy(session->buffer + offset, session->fw->data, session->fw->size);
-	fw_phys = iommu_iova_to_phys(iommu_get_domain_for_dev(vidc->dev), session->fw_addr);
-	if (!fw_phys)
-		return -EFAULT;
-
-	ret = pm_runtime_resume_and_get(vidc->dev);
-	if (ret)
-		return ret;
-
-	session->powered = true;
-	ret = vidc_start(vidc, session->fw_addr, fw_phys);
-	if (!ret && !decoder) {
-		vidc_pixel_cache_start(vidc);
-		session->pixel_cache = true;
-	}
-	return ret;
+	vidc->pixel_cache = false;
+	vidc->asleep = false;
 }
 
-static int vidc_session_end(struct msm8960_vidc *vidc,
-			    struct vidc_session *session)
+static int vidc_core_start(struct msm8960_vidc *vidc)
 {
-	int ret = 0, err;
+	int ret;
 
-	if (!session->powered)
-		goto free_buffer;
-	/* Stop instruction fetch before draining AXI and freeing firmware. */
-	writel(0x3fe, vidc->base + VIDC_SW_RESET);
-	readl(vidc->base + VIDC_SW_RESET);
-	if (vidc->irq_enabled) {
-		disable_irq(vidc->irq);
-		vidc->irq_enabled = false;
-	}
-	if (session->pixel_cache) {
-		err = vidc_pixel_cache_halt(vidc);
-		if (err) {
-			dev_err(vidc->dev, "Pixel cache halt timed out\n");
-			if (!ret)
-				ret = err;
+	if (!vidc->image) {
+		ret = request_firmware(&vidc->image, VIDC_FIRMWARE, vidc->dev);
+		if (ret) {
+			vidc->image = NULL;
+			return dev_err_probe(vidc->dev, ret, "Cannot load %s\n", VIDC_FIRMWARE);
+		}
+		if (!vidc->image->size || vidc->image->size > VIDC_GLOBAL_CONTEXT_SIZE) {
+			dev_err(vidc->dev, "Firmware size is outside the global context\n");
+			release_firmware(vidc->image);
+			vidc->image = NULL;
+			return -EINVAL;
 		}
 	}
-	err = vidc_axi_halt(vidc);
-	if (err) {
-		vidc_dump(vidc, "shutdown AXI halt timeout");
-		if (!ret)
-			ret = err;
-	}
-	writel(0, vidc->base + VIDC_SW_RESET);
-	readl(vidc->base + VIDC_SW_RESET);
-
-	err = pm_runtime_put_sync_suspend(vidc->dev);
-	if (err < 0 && !ret)
-		ret = err;
-free_buffer:
-	if (session->buffer)
-		dma_free_coherent(vidc->dev, session->alloc_size, session->buffer,
-				  session->dma_addr);
-	release_firmware(session->fw);
-	memset(session, 0, sizeof(*session));
+	memset(vidc->fw, 0, VIDC_FW_SIZE);
+	memcpy(vidc->fw, vidc->image->data, vidc->image->size);
+	vidc->sequence = 0;
+	ret = clk_set_rate(vidc->core_clk, VIDC_CORE_RATE);
+	if (ret)
+		return ret;
+	ret = vidc_power_get(vidc);
+	if (ret)
+		return ret;
+	ret = vidc_start(vidc);
+	if (ret)
+		vidc_core_stop(vidc);
+	vidc_power_put(vidc);
 	return ret;
 }
 
-/* Copied-input V4L2 codecs share one hardware owner. */
+/* Join the running firmware; the first stream starts it. Caller holds the device lock. */
+static int vidc_session_begin(struct msm8960_vidc *vidc, struct vidc_session *session)
+{
+	int ret;
+
+	if (list_count_nodes(&vidc->sessions) >= VIDC_MAX_STREAMS)
+		return -EBUSY;
+	if (list_empty(&vidc->sessions)) {
+		ret = vidc_core_start(vidc);
+		if (ret)
+			return ret;
+	}
+	list_add_tail(&session->node, &vidc->sessions);
+	return 0;
+}
+
+static void vidc_session_end(struct msm8960_vidc *vidc, struct vidc_session *session)
+{
+	if (list_empty(&session->node))
+		return;
+	list_del_init(&session->node);
+	if (list_empty(&vidc->sessions))
+		vidc_core_stop(vidc);
+}
+
 struct vidc_buffer {
 	struct v4l2_m2m_buffer m2m;
+	/* Where the encoder reads the planes; zero: they have to be copied. */
+	u32 input_y, input_c;
 	bool force_keyframe;
 	bool cpu_access;
 };
@@ -1456,7 +1562,7 @@ struct vidc_colorimetry {
 struct vidc_dec_stamp {
 	struct v4l2_timecode timecode;
 	u64 timestamp;
-	u32 tag, flags;
+	u32 flags;
 	bool valid;
 };
 
@@ -1477,6 +1583,7 @@ struct vidc_ctx {
 	struct v4l2_ctrl *bitrate;
 	struct v4l2_ctrl *level;
 	struct msm8960_vidc *vidc;
+	struct mutex lock;	/* of the queues; taken before the device lock */
 	struct work_struct work;
 	spinlock_t state_lock;
 	struct vidc_session session;
@@ -1493,22 +1600,24 @@ struct vidc_ctx {
 	bool failed;
 	bool decoder;
 	struct vidc_dec_info dec_info;
-	struct vidc_dec_stamp dec_stamps[VIDC_DEC_MAX_DPB];
+	struct vidc_dec_stamp dec_stamps[VIDC_DEC_MAX_DPB];	/* of the picture in a slot */
+	int dec_field;		/* the slot that waits for a second field, or negative */
+	bool dec_has_picture;	/* the current input has begun one */
 	struct vb2_v4l2_buffer *dec_last_src;
-	u32 dec_input, dec_source_sequence, dec_offset, dec_command, dec_drain_steps;
+	u32 dec_input, dec_source_sequence, dec_offset, dec_drain_steps;
 	u32 dec_noop_runs;
 	bool dec_header, dec_stopping, dec_draining;
 	bool dec_format_known;
+	u32 cap_stride, cap_lines;	/* of the luma in the CAPTURE buffers */
 	/* Output decoded pictures in decode order (V4L2_CID_MSM8960_VIDC_DECODE_ORDER). */
 	bool dec_decode_order;
 	/*
-	 * De-tile the previous picture while firmware decodes the next. Keep
-	 * its DPB slot in dec_hold until the worker finishes.
+	 * Copy a picture to its CAPTURE buffer while firmware decodes the
+	 * next. Its DPB slot stays in dec_hold until the worker finishes.
 	 */
 	struct work_struct dt_work;
 	struct vb2_v4l2_buffer *dt_src, *dt_dst;
 	const u8 *dt_pixels;
-	u32 dt_type, dt_slot, dt_sequence;
 	int dt_ret;
 	bool dt_pending;
 };
@@ -1533,11 +1642,14 @@ static const u32 vidc_h264_levels[] = {
 };
 
 static enum v4l2_mpeg_video_h264_level
-vidc_min_level(struct vidc_ctx *ctx, bool frame_rc)
+vidc_min_level(struct vidc_ctx *ctx, bool frame_rc, u32 bitrate)
 {
-	u32 level = frame_rc ? max(ctx->layout.level, 30U) : ctx->layout.level;
+	u32 level = ctx->layout.level;
 	enum v4l2_mpeg_video_h264_level value;
 
+	/* Baseline streams have up to 10, 14 and 20 Mbit/s at levels 3.0, 3.1 and 4.0. */
+	if (frame_rc)
+		level = max(level, bitrate > 14000000 ? 40U : bitrate > 10000000 ? 31U : 30U);
 	switch (level) {
 	case 11:
 		value = V4L2_MPEG_VIDEO_H264_LEVEL_1_1;
@@ -1564,14 +1676,15 @@ static int vidc_try_ctrl(struct v4l2_ctrl *ctrl)
 	struct vidc_ctx *ctx = container_of(ctrl->handler, struct vidc_ctx, controls);
 
 	if (ctrl->id == V4L2_CID_MPEG_VIDEO_H264_LEVEL)
-		ctrl->val = max(ctrl->val, (s32)vidc_min_level(ctx, ctx->frame_rc->cur.val));
+		ctrl->val = max(ctrl->val, (s32)vidc_min_level(ctx, ctx->frame_rc->cur.val,
+							       ctx->bitrate->cur.val));
 	return 0;
 }
 
 /* Caller holds the control-handler lock. Keep a higher selected level. */
-static int vidc_update_level(struct vidc_ctx *ctx, bool frame_rc)
+static int vidc_update_level(struct vidc_ctx *ctx, bool frame_rc, u32 bitrate)
 {
-	s32 value = vidc_min_level(ctx, frame_rc);
+	s32 value = vidc_min_level(ctx, frame_rc, bitrate);
 	int ret;
 
 	ret = __v4l2_ctrl_modify_range(ctx->level, V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
@@ -1593,11 +1706,17 @@ static int vidc_s_ctrl(struct v4l2_ctrl *ctrl)
 		spin_unlock_irqrestore(&ctx->state_lock, flags);
 		return 0;
 	}
-	/* Header parameters stay fixed until CAPTURE stops the session. */
-	if (READ_ONCE(ctx->started))
+	if (READ_ONCE(ctx->started)) {
+		/* The next picture takes a new bit rate; the level stays. */
+		if (ctrl->id == V4L2_CID_MPEG_VIDEO_BITRATE)
+			return 0;
+		/* Header parameters stay fixed until CAPTURE stops the session. */
 		return -EBUSY;
+	}
 	if (ctrl->id == V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE)
-		return vidc_update_level(ctx, ctrl->val);
+		return vidc_update_level(ctx, ctrl->val, ctx->bitrate->cur.val);
+	if (ctrl->id == V4L2_CID_MPEG_VIDEO_BITRATE)
+		return vidc_update_level(ctx, ctx->frame_rc->cur.val, ctrl->val);
 	return 0;
 }
 
@@ -1670,7 +1789,6 @@ static void vidc_controls_grab(struct vidc_ctx *ctx, bool grabbed)
 	v4l2_ctrl_grab(ctx->qp_p, grabbed);
 	v4l2_ctrl_grab(ctx->gop, grabbed);
 	v4l2_ctrl_grab(ctx->frame_rc, grabbed);
-	v4l2_ctrl_grab(ctx->bitrate, grabbed);
 	v4l2_ctrl_grab(ctx->level, grabbed);
 }
 
@@ -1699,69 +1817,105 @@ static void vidc_return_buffers(struct vidc_ctx *ctx, enum v4l2_buf_type type,
 /* Caller holds the device lock; streamoff has waited for running jobs. */
 static void vidc_dec_dt_wait(struct vidc_ctx *ctx);
 
-static void vidc_ctx_end(struct vidc_ctx *ctx)
+/* The stream has no channel any more, so the firmware writes nothing for it. */
+static void vidc_ctx_stopped(struct vidc_ctx *ctx)
 {
-	struct msm8960_vidc *vidc = ctx->vidc;
 	unsigned long flags;
-	int ret = 0, err;
 
-	if (!ctx->started)
-		return;
-	/* The firmware reads nothing after this, but the worker still owns buffers. */
-	if (ctx->decoder)
-		vidc_dec_dt_wait(ctx);
-	if (!ctx->failed)
-		ret = vidc_close_channel(vidc, ctx->instance);
-	err = vidc_session_end(vidc, &ctx->session);
-	if (!ret)
-		ret = err;
-	WRITE_ONCE(ctx->started, false);
 	if (ctx->decoder) {
+		vidc_dec_dt_wait(ctx);
 		ctx->dec_header = false;
-		ctx->dec_stopping = false;
+		WRITE_ONCE(ctx->dec_stopping, false);
 		ctx->dec_draining = false;
 		ctx->dec_last_src = NULL;
 	}
+	WRITE_ONCE(ctx->started, false);
 	vidc_controls_grab(ctx, false);
 	spin_lock_irqsave(&ctx->state_lock, flags);
 	ctx->force_keyframe = false;
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
-	vidc->owner = NULL;
-	if (ret)
-		dev_err(vidc->dev, "%s session cleanup failed: %d\n",
-			ctx->decoder ? "Decoder" : "Encoder", ret);
+}
+
+static void vidc_ctx_free(struct vidc_ctx *ctx)
+{
+	vidc_area_free(ctx->vidc, &ctx->session.work);
+	vidc_area_free(ctx->vidc, &ctx->session.dpb);
+	ctx->session.stream_dirty = 0;
+}
+
+/* Without firmware no stream can go on: it is lost, or the driver goes. */
+static void vidc_end_all(struct msm8960_vidc *vidc)
+{
+	struct vidc_session *session, *next;
+	struct vidc_ctx *ctx;
+
+	if (list_empty(&vidc->sessions))
+		return;
+	vidc_core_stop(vidc);
+	list_for_each_entry_safe(session, next, &vidc->sessions, node) {
+		ctx = container_of(session, struct vidc_ctx, session);
+		list_del_init(&session->node);
+		WRITE_ONCE(ctx->failed, true);
+		vidc_ctx_stopped(ctx);
+		vidc_ctx_free(ctx);
+		vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
+		vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+	}
+}
+
+/* Close the channel. Memory and firmware stay: a decoder goes on after a seek. */
+static void vidc_ctx_close(struct vidc_ctx *ctx)
+{
+	int ret;
+
+	if (!ctx->started)
+		return;
+	vidc_ctx_stopped(ctx);
+	ret = vidc_close_channel(ctx->vidc, ctx->instance);
+	if (ret) {
+		dev_err(ctx->vidc->dev, "Cannot close a stream (%d), restarting the firmware\n",
+			ret);
+		vidc_end_all(ctx->vidc);
+	}
+}
+
+static void vidc_ctx_release(struct vidc_ctx *ctx)
+{
+	vidc_ctx_close(ctx);
+	vidc_session_end(ctx->vidc, &ctx->session);
+	vidc_ctx_free(ctx);
+}
+
+static void vidc_ctx_fail(struct vidc_ctx *ctx)
+{
+	if (ctx->vidc->response_error)
+		vidc_end_all(ctx->vidc);
+	vidc_ctx_release(ctx);
+	WRITE_ONCE(ctx->failed, true);
 }
 
 static unsigned int vidc_queue_size(struct vidc_ctx *ctx, enum v4l2_buf_type type)
 {
 	if (ctx->decoder)
-		return V4L2_TYPE_IS_OUTPUT(type) ? VIDC_DEC_STREAM_SIZE :
-		       vidc_dec_stride(ctx->layout.width) * ctx->layout.height * 3 / 2;
+		return V4L2_TYPE_IS_OUTPUT(type) ? ctx->session.stream_size :
+		       ctx->cap_stride * ctx->cap_lines * 3 / 2;
 	return V4L2_TYPE_IS_OUTPUT(type) ?
 	       ctx->stride * ctx->layout.height * 3 / 2 :
 	       SZ_4K + ctx->layout.stream_size;
 }
 
-static void vidc_copy_input(struct vidc_ctx *ctx, const u8 *input)
+static void vidc_copy_plane(const struct vidc_ctx *ctx, u8 *output, const u8 *input,
+			    unsigned int lines)
 {
 	const struct vidc_layout *l = &ctx->session.layout;
-	u8 *output = ctx->session.fw_buffer + l->input_y;
 	unsigned int y;
 
-	if (ctx->stride == l->width) {
-		size_t y_size = l->width * l->height;
-
-		memcpy(output, input, y_size);
-		memcpy(ctx->session.fw_buffer + l->input_c, input + y_size, y_size / 2);
+	if (ctx->stride == l->stride) {
+		memcpy(output, input, l->stride * lines);
 		return;
 	}
-
-	for (y = 0; y < l->height; y++)
-		memcpy(output + y * l->width, input + y * ctx->stride, l->width);
-	input += ctx->stride * l->height;
-	output = ctx->session.fw_buffer + l->input_c;
-	for (y = 0; y < l->height / 2; y++)
-		memcpy(output + y * l->width, input + y * ctx->stride, l->width);
+	for (y = 0; y < lines; y++)
+		memcpy(output + y * l->stride, input + y * ctx->stride, l->stride);
 }
 
 static int vidc_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
@@ -1778,6 +1932,23 @@ static int vidc_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
 	return 0;
 }
 
+/*
+ * Offset of a plane from the firmware base, if the encoder can read it in
+ * place: with its own stride, at a 2 KiB step and in the range above the
+ * firmware.
+ */
+static u32 vidc_input_offset(struct vidc_ctx *ctx, struct vb2_buffer *vb, u32 plane)
+{
+	dma_addr_t base = ctx->vidc->fw_addr;
+	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+
+	if (ctx->stride != ctx->layout.stride || addr < base ||
+	    addr - base + vb2_plane_size(vb, 0) > VIDC_ADDRESS_RANGE ||
+	    !IS_ALIGNED(addr - base + plane, VIDC_ADDRESS_STEP))
+		return 0;
+	return addr - base + plane;
+}
+
 static int vidc_buf_prepare(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *buf = to_vb2_v4l2_buffer(vb);
@@ -1785,6 +1956,7 @@ static int vidc_buf_prepare(struct vb2_buffer *vb)
 	bool output = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type);
 	struct vidc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	unsigned int size = vidc_queue_size(ctx, vb->vb2_queue->type);
+	long timeout;
 	int ret;
 
 	if (vb2_plane_size(vb, 0) < size)
@@ -1804,15 +1976,23 @@ static int vidc_buf_prepare(struct vb2_buffer *vb)
 			buf->field = V4L2_FIELD_NONE;
 		if (buf->field != V4L2_FIELD_NONE)
 			return -EINVAL;
-		if (vb->memory == VB2_MEMORY_DMABUF) {
-			if (!vb2_plane_vaddr(vb, 0))
-				return -EFAULT;
-			/* Wait for producers in the ioctl, before queuing work or taking the device lock. */
-			ret = dma_buf_begin_cpu_access(vb->planes[0].dbuf, DMA_FROM_DEVICE);
-			if (ret)
-				return ret;
-			buffer->cpu_access = true;
+		buffer->input_y = vidc_input_offset(ctx, vb, 0);
+		buffer->input_c = vidc_input_offset(ctx, vb, ctx->stride * ctx->layout.height);
+		if (vb->memory != VB2_MEMORY_DMABUF)
+			return 0;
+		/* Wait for producers in the ioctl, before queuing work or taking the device lock. */
+		if (buffer->input_y && buffer->input_c) {
+			timeout = dma_resv_wait_timeout(vb->planes[0].dbuf->resv,
+							DMA_RESV_USAGE_WRITE, true,
+							MAX_SCHEDULE_TIMEOUT);
+			return timeout < 0 ? timeout : 0;
 		}
+		if (!vb2_plane_vaddr(vb, 0))
+			return -EFAULT;
+		ret = dma_buf_begin_cpu_access(vb->planes[0].dbuf, DMA_FROM_DEVICE);
+		if (ret)
+			return ret;
+		buffer->cpu_access = true;
 	} else {
 		vb2_set_plane_payload(vb, 0, 0);
 		buf->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
@@ -1837,13 +2017,26 @@ static int vidc_end_cpu_access(struct vb2_buffer *vb)
 	return ret;
 }
 
-static int vidc_prepare_input(struct vidc_ctx *ctx, struct vb2_buffer *vb)
+static int vidc_prepare_input(struct vidc_ctx *ctx, struct vb2_buffer *vb,
+			      struct vidc_picture *picture)
 {
-	const void *input = vb2_plane_vaddr(vb, 0);
+	struct vidc_buffer *buffer = container_of(to_vb2_v4l2_buffer(vb),
+						struct vidc_buffer, m2m.vb);
+	const struct vidc_layout *l = &ctx->session.layout;
+	const u8 *input;
 
+	picture->input_y = buffer->input_y ?: l->input_y;
+	picture->input_c = buffer->input_c ?: l->input_c;
+	if (buffer->input_y && buffer->input_c)
+		return 0;
+	input = vb2_plane_vaddr(vb, 0);
 	if (!input)
 		return -EFAULT;
-	vidc_copy_input(ctx, input);
+	if (!buffer->input_y)
+		vidc_copy_plane(ctx, vidc_work(&ctx->session, l->input_y), input, l->height);
+	if (!buffer->input_c)
+		vidc_copy_plane(ctx, vidc_work(&ctx->session, l->input_c),
+				input + ctx->stride * l->height, l->height / 2);
 	return vidc_end_cpu_access(vb);
 }
 
@@ -1874,6 +2067,36 @@ static void vidc_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
 }
 
+/* On failure the caller cleans up with vidc_ctx_fail(). */
+static int vidc_enc_begin(struct vidc_ctx *ctx, const struct vidc_enc_params *params)
+{
+	struct vidc_session *session = &ctx->session;
+	struct msm8960_vidc *vidc = ctx->vidc;
+	int ret;
+
+	session->layout = ctx->layout;
+	session->params = *params;
+	session->bitrate_changed = false;
+	ret = vidc_area_alloc(vidc, &session->work, session->layout.end);
+	if (ret)
+		return ret;
+	vidc_layout_move(&session->layout, session->work.base);
+	ret = vidc_session_begin(vidc, session) ?: vidc_power_get(vidc);
+	if (ret)
+		return ret;
+	if (!vidc->pixel_cache) {
+		vidc_pixel_cache_start(vidc);
+		vidc->pixel_cache = true;
+	}
+	ret = vidc_open_channel(vidc, false, session->layout.context, &ctx->instance);
+	if (!ret) {
+		WRITE_ONCE(ctx->started, true);
+		ret = vidc_encoder_header(vidc, ctx->instance, session);
+	}
+	vidc_power_put(vidc);
+	return ret;
+}
+
 static int vidc_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct vidc_ctx *ctx = vb2_get_drv_priv(q);
@@ -1895,14 +2118,12 @@ static int vidc_start_streaming(struct vb2_queue *q, unsigned int count)
 		return 0;
 
 	mutex_lock(&vidc->lock);
-	if (vidc->owner || vidc->system_sleep || READ_ONCE(vidc->removing)) {
+	if (READ_ONCE(vidc->removing)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
-	vidc->owner = ctx;
 	WRITE_ONCE(ctx->failed, false);
 	ctx->sequence = 0;
-	vidc->header_size = 0;
 	v4l2_ctrl_lock(ctx->qp_i);
 	params = (struct vidc_enc_params) {
 		.qp_i = ctx->qp_i->cur.val,
@@ -1915,21 +2136,11 @@ static int vidc_start_streaming(struct vb2_queue *q, unsigned int count)
 		.nv21 = ctx->pixelformat == V4L2_PIX_FMT_NV21,
 	};
 	v4l2_ctrl_unlock(ctx->qp_i);
-	ret = vidc_session_begin(vidc, &ctx->session, false, &ctx->layout, &params);
-	if (!ret)
-		ret = vidc_open_channel(vidc, &ctx->instance);
-	if (!ret)
-		ret = vidc_encoder_header(vidc, ctx->instance, &ctx->session);
-	if (ret) {
-		vidc_session_end(vidc, &ctx->session);
-		goto release_owner;
-	}
-	WRITE_ONCE(ctx->started, true);
-	vidc_controls_grab(ctx, true);
-	goto unlock;
-
-release_owner:
-	vidc->owner = NULL;
+	ret = vidc_enc_begin(ctx, &params);
+	if (ret)
+		vidc_ctx_fail(ctx);
+	else
+		vidc_controls_grab(ctx, true);
 unlock:
 	mutex_unlock(&vidc->lock);
 	if (ret) {
@@ -1950,7 +2161,7 @@ static void vidc_stop_streaming(struct vb2_queue *q)
 	ctx->streaming[V4L2_TYPE_IS_OUTPUT(q->type)] = false;
 	mutex_lock(&ctx->vidc->lock);
 	if (V4L2_TYPE_IS_CAPTURE(q->type) || !ctx->streaming[0])
-		vidc_ctx_end(ctx);
+		vidc_ctx_release(ctx);
 	mutex_unlock(&ctx->vidc->lock);
 	vidc_return_buffers(ctx, q->type, VB2_BUF_STATE_ERROR);
 	spin_lock_irqsave(&ctx->state_lock, flags);
@@ -1962,13 +2173,46 @@ static void vidc_stop_streaming(struct vb2_queue *q)
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
 }
 
+/* On failure the caller cleans up with vidc_ctx_fail(). */
+static int vidc_dec_begin(struct vidc_ctx *ctx)
+{
+	struct vidc_session *session = &ctx->session;
+	struct msm8960_vidc *vidc = ctx->vidc;
+	int ret;
+
+	session->layout = ctx->layout;
+	session->params = vidc_default_params;
+	session->dec_hold = 0;
+	if (!session->work.buffer) {
+		/* A page of zeroes ends the largest access unit. */
+		ret = vidc_area_alloc(vidc, &session->work,
+				      VIDC_DEC_STREAM_OFFSET + session->stream_size + SZ_4K);
+		if (ret)
+			return ret;
+	} else {
+		memset(session->work.start, 0, VIDC_DEC_STREAM_OFFSET);
+	}
+	if (list_empty(&session->node)) {
+		ret = vidc_session_begin(vidc, session);
+		if (ret)
+			return ret;
+	}
+	ret = vidc_power_get(vidc);
+	if (ret)
+		return ret;
+	ret = vidc_open_channel(vidc, true, session->work.base, &ctx->instance);
+	if (!ret)
+		WRITE_ONCE(ctx->started, true);
+	vidc_power_put(vidc);
+	return ret;
+}
+
 /* CAPTURE owns linear buffers; firmware keeps its tiled DPBs. */
 static int vidc_dec_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct vidc_ctx *ctx = vb2_get_drv_priv(q);
 	struct msm8960_vidc *vidc = ctx->vidc;
 	bool output = V4L2_TYPE_IS_OUTPUT(q->type);
-	struct vidc_enc_params dec_params;
 	int ret = 0;
 
 	mutex_lock(&vidc->lock);
@@ -1978,44 +2222,26 @@ static int vidc_dec_start_streaming(struct vb2_queue *q, unsigned int count)
 			ret = -EPIPE;
 		goto unlock;
 	}
-	if (vidc->owner || vidc->system_sleep || READ_ONCE(vidc->removing)) {
+	if (READ_ONCE(vidc->removing)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
-	vidc->owner = ctx;
-	ctx->failed = false;
+	WRITE_ONCE(ctx->failed, false);
 	ctx->sequence = 0;
 	ctx->dec_input = 0;
 	ctx->dec_source_sequence = 0;
 	ctx->dec_offset = 0;
-	ctx->dec_command = 3;
 	ctx->dec_drain_steps = 0;
 	ctx->dec_noop_runs = 0;
 	ctx->dt_ret = 0;
-	ctx->dt_pending = false;
-	ctx->dec_header = false;
-	ctx->dec_stopping = false;
-	ctx->dec_draining = false;
-	ctx->dec_last_src = NULL;
+	ctx->dec_field = -1;
+	ctx->dec_has_picture = false;
 	memset(ctx->dec_stamps, 0, sizeof(ctx->dec_stamps));
-	memset(&ctx->dec_info, 0, sizeof(ctx->dec_info));
-	dec_params = vidc_default_params;
-	dec_params.fps = VIDC_DEC_ASSUMED_FPS;
-	ret = vidc_session_begin(vidc, &ctx->session, true, &ctx->layout, &dec_params);
-	if (!ret)
-		ret = vidc_command(vidc, VIDC_CMD_OPEN_CH, VIDC_RET_OPEN_CH,
-				   VIDC_CODEC_H264_DECODE | VIDC_CONTEXT_INITIALIZED,
-				   VIDC_DEC_PCACHE_DISABLE, VIDC_FW_SIZE >> 11,
-				   VIDC_DEC_CONTEXT_SIZE);
-	if (!ret && vidc->args[0] >= VIDC_INVALID_INST_ID)
-		ret = -EIO;
+	ret = vidc_dec_begin(ctx);
 	if (ret) {
-		vidc_session_end(vidc, &ctx->session);
-		vidc->owner = NULL;
+		vidc_ctx_fail(ctx);
 		goto unlock;
 	}
-	ctx->instance = vidc->args[0];
-	WRITE_ONCE(ctx->started, true);
 	v4l2_m2m_clear_state(ctx->fh.m2m_ctx);
 	vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 unlock:
@@ -2035,7 +2261,7 @@ static void vidc_dec_stop_streaming(struct vb2_queue *q)
 	flush_work(&ctx->work);
 	mutex_lock(&ctx->vidc->lock);
 	WRITE_ONCE(ctx->streaming[output], false);
-	vidc_ctx_end(ctx);
+	vidc_ctx_close(ctx);
 	if (output) {
 		/* Drop old EOS state before the first post-seek OUTPUT QBUF. */
 		v4l2_m2m_clear_state(ctx->fh.m2m_ctx);
@@ -2057,151 +2283,73 @@ static void vidc_dec_stop_streaming(struct vb2_queue *q)
 	vidc_return_buffers(ctx, q->type, VB2_BUF_STATE_ERROR);
 }
 
-static int vidc_dec_surface(struct vidc_ctx *ctx, u32 y, u32 c, const u8 **pixels)
+/* The DPB slot that a pair of plane addresses stands for. */
+static int vidc_dec_slot(const struct vidc_ctx *ctx, u32 y, u32 c)
 {
 	const struct vidc_dec_info *info = &ctx->dec_info;
-	u32 stride = info->luma_size + info->chroma_size + info->mv_size;
-	u32 offset;
+	u64 base = (u64)ctx->vidc->fw_addr + ctx->session.dpb.base;
 	unsigned int i;
 
-	for (i = 0; i < info->dpb_count; i++) {
-		offset = VIDC_DEC_DPB_OFFSET + i * stride;
-		if (((u64)y << 11) == ctx->session.fw_addr + offset &&
-		    ((u64)c << 11) == ctx->session.fw_addr + offset + info->luma_size) {
-			*pixels = ctx->session.fw_buffer + offset;
-			return 0;
-		}
+	for (i = 0; i < info->dpb_count; i++, base += vidc_decoder_slot_size(info)) {
+		if ((u64)y << 11 == base && (u64)c << 11 == base + info->luma_size)
+			return i;
 	}
 	return -EIO;
 }
 
-/* Return a copied display picture, or an empty LAST buffer at DPB_EMPTY. */
-static int vidc_dec_display(struct vidc_ctx *ctx, const struct vidc_dec_result *result)
+/*
+ * An input that gives no picture comes back with an error, so the client need
+ * not wait for one: refused inputs, and second fields.
+ */
+static enum vb2_buffer_state vidc_dec_source_state(const struct vidc_ctx *ctx)
 {
-	struct vb2_v4l2_buffer *dst;
-	struct vidc_dec_stamp *stamp;
-	const u8 *pixels;
-	void *output;
-	u32 status = result->display_status & 7;
-	u32 size = vidc_dec_stride(ctx->dec_info.width) * ctx->dec_info.height * 3 / 2;
-	bool empty = status == VIDC_DEC_DPB_EMPTY;
-	int ret;
-
-	/* Bit 6 flags the sequence crop; coding and resolution-change bits are errors. */
-	if (result->display_status & (BIT(3) | GENMASK(5, 4)))
-		return -EIO;
-	if ((result->display_status & BIT(6)) && !vidc_dec_has_crop(&ctx->dec_info))
-		return -EIO;
-	if (status == VIDC_DEC_NOOP || (!ctx->dec_draining && status == 0))
-		return 0;
-	if (empty) {
-		if (!ctx->dec_draining || ctx->sequence != ctx->dec_input)
-			return -EIO;
-	} else if (status != VIDC_DEC_DISPLAY_ONLY &&
-		   (ctx->dec_draining || status != 1)) {
-		return -EIO;
-	}
-	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	if (!dst || vb2_plane_size(&dst->vb2_buf, 0) < size)
-		return -ENOSPC;
-	dst->field = V4L2_FIELD_NONE;
-	dst->sequence = ctx->sequence;
-	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
-			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST | V4L2_BUF_FLAG_TIMECODE |
-			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
-	if (empty) {
-		dst->vb2_buf.timestamp = 0;
-		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-		dst->flags |= V4L2_BUF_FLAG_LAST;
-		v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
-		v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
-		ctx->dec_draining = false;
-		ctx->dec_stopping = false;
-		vidc_eos(ctx);
-		return 0;
-	}
-	/* Display order may differ from decode order for B pictures. */
-	if (!result->tag || result->tag > ctx->dec_input || ctx->sequence >= ctx->dec_input) {
-		dev_err(ctx->vidc->dev, "Invalid display tag %u: accepted=%u displayed=%u\n",
-			result->tag, ctx->dec_input, ctx->sequence);
-		return -EIO;
-	}
-	stamp = &ctx->dec_stamps[(result->tag - 1) % VIDC_DEC_MAX_DPB];
-	if (!stamp->valid || stamp->tag != result->tag) {
-		dev_err(ctx->vidc->dev, "Display tag %u has no outstanding source\n", result->tag);
-		return -EIO;
-	}
-	ret = vidc_dec_surface(ctx, result->display_y, result->display_c, &pixels);
-	if (ret)
-		return ret;
-	output = vb2_plane_vaddr(&dst->vb2_buf, 0);
-	if (!output)
-		return -EFAULT;
-	ret = vidc_decoder_to_nv12(&ctx->dec_info, pixels, output,
-				   vidc_dec_stride(ctx->dec_info.width));
-	if (ret)
-		return ret;
-	dst->vb2_buf.timestamp = stamp->timestamp;
-	dst->vb2_buf.copied_timestamp = true;
-	dst->timecode = stamp->timecode;
-	dst->flags |= stamp->flags;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, size);
-	stamp->valid = false;
-	ctx->sequence++;
-	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
-	return 0;
+	return ctx->dec_has_picture ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR;
 }
 
-/* Return this input's decoded picture and timestamp in its queued CAPTURE buffer. */
-static void vidc_dec_source_done(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src)
+static void vidc_dec_source_done(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src,
+				 enum vb2_buffer_state state)
 {
 	if (ctx->dec_stopping && ctx->dec_last_src == src) {
 		ctx->dec_draining = true;
 		ctx->dec_last_src = NULL;
 	}
 	ctx->dec_offset = 0;
+	ctx->dec_has_picture = false;
 	src->sequence = ctx->dec_source_sequence++;
 	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
+	if (state != VB2_BUF_STATE_ACTIVE)
+		v4l2_m2m_buf_done(src, state);
 }
 
-/* De-tile the held picture into its CAPTURE buffer and complete both buffers. */
-static void vidc_dec_detile_work(struct work_struct *work)
+/* Copy the picture to its CAPTURE buffer and complete that, and the input if it waits. */
+static void vidc_dec_copy_work(struct work_struct *work)
 {
 	struct vidc_ctx *ctx = container_of(work, struct vidc_ctx, dt_work);
 	struct vb2_v4l2_buffer *src = ctx->dt_src, *dst = ctx->dt_dst;
-	u32 stride = vidc_dec_stride(ctx->dec_info.width);
-	u32 size = stride * ctx->dec_info.height * 3 / 2;
-	void *output = vb2_plane_vaddr(&dst->vb2_buf, 0);
-	int ret = output ? 0 : -EFAULT;
+	struct dma_buf *dbuf = dst->vb2_buf.planes[0].dbuf;
+	const struct vidc_detile job = {
+		.info = &ctx->dec_info,
+		.tiled = ctx->dt_pixels,
+		.linear = vb2_plane_vaddr(&dst->vb2_buf, 0),
+		.stride = ctx->cap_stride,
+		.lines = ctx->cap_lines,
+	};
+	int ret = 0;
 
-	if (!ret)
-		ret = vidc_decoder_to_nv12(&ctx->dec_info, ctx->dt_pixels, output, stride);
-	if (ret) {
-		ctx->dt_ret = ret;
-		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_ERROR);
-		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
-		return;
+	if (dbuf)
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE);
+	if (!ret) {
+		vidc_decoder_to_nv12(&job);
+		if (dbuf)
+			ret = dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
 	}
-	dst->field = V4L2_FIELD_NONE;
-	dst->sequence = ctx->dt_sequence;
-	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
-			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST | V4L2_BUF_FLAG_TIMECODE |
-			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
-	dst->flags |= src->flags & (V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
-	dst->flags |= (ctx->dt_type & 7) == 1 ? V4L2_BUF_FLAG_KEYFRAME :
-		      (ctx->dt_type & 7) == 2 ? V4L2_BUF_FLAG_PFRAME : V4L2_BUF_FLAG_BFRAME;
-	dst->vb2_buf.timestamp = src->vb2_buf.timestamp;
-	dst->vb2_buf.copied_timestamp = true;
-	dst->timecode = src->timecode;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, size);
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
-	v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
+	ctx->dt_ret = ret;
+	v4l2_m2m_buf_done(dst, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+	if (src)
+		v4l2_m2m_buf_done(src, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
-/* Wait for the previous picture's de-tile; its DPB slot is free afterwards. */
+/* Wait for the copy of the previous picture; its DPB slot is free afterwards. */
 static void vidc_dec_dt_wait(struct vidc_ctx *ctx)
 {
 	if (!ctx->dt_pending)
@@ -2211,262 +2359,329 @@ static void vidc_dec_dt_wait(struct vidc_ctx *ctx)
 	ctx->session.dec_hold = 0;
 }
 
-/*
- * Queue de-tiling and keep both buffers until it finishes. The next firmware
- * command can run meanwhile.
- */
-static int vidc_dec_emit_async(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src,
-			       const u8 *pixels, u32 type)
+/* The next CAPTURE buffer, taken from the queue and described, but without its pixels. */
+static struct vb2_v4l2_buffer *vidc_dec_next_picture(struct vidc_ctx *ctx,
+						     const struct vidc_dec_stamp *stamp)
 {
-	u32 size = vidc_dec_stride(ctx->dec_info.width) * ctx->dec_info.height * 3 / 2;
-	u32 dpb = ctx->dec_info.luma_size + ctx->dec_info.chroma_size + ctx->dec_info.mv_size;
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	u32 size = vidc_queue_size(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
 
 	if (!dst || vb2_plane_size(&dst->vb2_buf, 0) < size)
-		return -ENOSPC;
+		return ERR_PTR(-ENOSPC);
 	if (!vb2_plane_vaddr(&dst->vb2_buf, 0))
-		return -EFAULT;
-	/* Wait before reusing the previous picture's slot. */
-	vidc_dec_dt_wait(ctx);
-	if (ctx->dt_ret)
-		return ctx->dt_ret;
-	ctx->dt_src = src;
-	ctx->dt_dst = dst;
-	ctx->dt_pixels = pixels;
-	ctx->dt_type = type;
-	ctx->dt_slot = (pixels - (const u8 *)ctx->session.fw_buffer - VIDC_DEC_DPB_OFFSET) / dpb;
-	ctx->dt_sequence = ctx->sequence++;
-	ctx->dec_input++;
-	if (ctx->dec_stopping && ctx->dec_last_src == src) {
-		ctx->dec_draining = true;
-		ctx->dec_last_src = NULL;
-	}
-	ctx->dec_offset = 0;
-	src->sequence = ctx->dec_source_sequence++;
-	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	ctx->dt_pending = true;
-	queue_work(vidc_wq, &ctx->dt_work);
-	return 0;
-}
-
-/*
- * Firmware needs an IDR or recovery point before decoding. Return black
- * pictures until then so the client can keep feeding input, as downstream
- * does.
- */
-static int vidc_dec_emit_skipped(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src)
-{
-	u32 stride = vidc_dec_stride(ctx->dec_info.width);
-	u32 luma = stride * ctx->dec_info.height;
-	u32 size = luma * 3 / 2;
-	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	u8 *output;
-
-	if (!dst || vb2_plane_size(&dst->vb2_buf, 0) < size)
-		return -ENOSPC;
-	output = vb2_plane_vaddr(&dst->vb2_buf, 0);
-	if (!output)
-		return -EFAULT;
-	/* Return the previous picture first. */
-	vidc_dec_dt_wait(ctx);
-	if (ctx->dt_ret)
-		return ctx->dt_ret;
-	memset(output, 0x10, luma);
-	memset(output + luma, 0x80, luma / 2);
+		return ERR_PTR(-EFAULT);
 	dst->field = V4L2_FIELD_NONE;
 	dst->sequence = ctx->sequence++;
 	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
 			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST | V4L2_BUF_FLAG_TIMECODE |
 			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
-	dst->flags |= (src->flags & (V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK)) |
-		      V4L2_BUF_FLAG_PFRAME;
-	dst->vb2_buf.timestamp = src->vb2_buf.timestamp;
+	dst->flags |= stamp->flags;
+	dst->vb2_buf.timestamp = stamp->timestamp;
 	dst->vb2_buf.copied_timestamp = true;
-	dst->timecode = src->timecode;
+	dst->timecode = stamp->timecode;
 	vb2_set_plane_payload(&dst->vb2_buf, 0, size);
-	ctx->dec_input++;
-	if (ctx->dec_stopping && ctx->dec_last_src == src) {
-		ctx->dec_draining = true;
-		ctx->dec_last_src = NULL;
-	}
-	ctx->dec_offset = 0;
-	src->sequence = ctx->dec_source_sequence++;
-	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
-	v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
+	return dst;
+}
+
+static void vidc_dec_stamp(struct vidc_dec_stamp *stamp, const struct vb2_v4l2_buffer *src,
+			   u32 type)
+{
+	stamp->timestamp = src->vb2_buf.timestamp;
+	stamp->timecode = src->timecode;
+	stamp->flags = src->flags & (V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+	stamp->flags |= (type & 7) == 1 ? V4L2_BUF_FLAG_KEYFRAME :
+			(type & 7) == 2 ? V4L2_BUF_FLAG_PFRAME : V4L2_BUF_FLAG_BFRAME;
+	stamp->valid = true;
+}
+
+/*
+ * Start copying a decoded picture. "src", if any, is an input already taken
+ * from its queue, which completes together with the picture.
+ */
+static int vidc_dec_emit(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src, unsigned int slot)
+{
+	struct vidc_dec_stamp *stamp = &ctx->dec_stamps[slot];
+	struct vb2_v4l2_buffer *dst;
+
+	/* One after the other, so the pictures stay in order. */
+	vidc_dec_dt_wait(ctx);
+	if (ctx->dt_ret)
+		return ctx->dt_ret;
+	dst = vidc_dec_next_picture(ctx, stamp);
+	if (IS_ERR(dst))
+		return PTR_ERR(dst);
+	stamp->valid = false;
+	ctx->dt_src = src;
+	ctx->dt_dst = dst;
+	ctx->dt_pixels = ctx->session.dpb.start + slot * vidc_decoder_slot_size(&ctx->dec_info);
+	ctx->session.dec_hold = BIT(slot);
+	ctx->dt_pending = true;
+	queue_work(vidc_wq, &ctx->dt_work);
 	return 0;
 }
 
-static void vidc_dec_device_work(struct work_struct *work)
+/* Return the picture that is due for display, or an empty LAST buffer at DPB_EMPTY. */
+static int vidc_dec_display(struct vidc_ctx *ctx, const struct vidc_dec_result *result)
+{
+	struct vb2_v4l2_buffer *dst;
+	u32 status = result->display_status & 7;
+	int slot;
+
+	/* Bit 3 tells interlaced coding, bit 6 the sequence crop; 5:4 a new size. */
+	if (result->display_status & GENMASK(5, 4))
+		return -EOPNOTSUPP;
+	if (status == VIDC_DEC_NOOP || (!ctx->dec_draining && status == 0))
+		return 0;
+	if (status == VIDC_DEC_DPB_EMPTY) {
+		if (!ctx->dec_draining)
+			return -EIO;
+		vidc_dec_dt_wait(ctx);
+		if (ctx->dt_ret)
+			return ctx->dt_ret;
+		dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+		if (!dst)
+			return -ENOSPC;
+		dst->field = V4L2_FIELD_NONE;
+		dst->sequence = ctx->sequence;
+		dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE);
+		dst->flags |= V4L2_BUF_FLAG_LAST;
+		dst->vb2_buf.timestamp = 0;
+		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+		v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+		v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+		ctx->dec_draining = false;
+		WRITE_ONCE(ctx->dec_stopping, false);
+		vidc_eos(ctx);
+		return 0;
+	}
+	slot = vidc_dec_slot(ctx, result->display_y, result->display_c);
+	if (slot < 0)
+		return slot;
+	/* Firmware fills gaps in broken streams with pictures nobody sent. */
+	return ctx->dec_stamps[slot].valid ? vidc_dec_emit(ctx, NULL, slot) : 0;
+}
+
+/*
+ * Firmware needs an IDR or recovery point before decoding. In decode order,
+ * return black pictures until then so the client can keep feeding input, as
+ * downstream does.
+ */
+static int vidc_dec_emit_skipped(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src)
+{
+	u32 luma = ctx->cap_stride * ctx->cap_lines;
+	struct vidc_dec_stamp stamp;
+	struct vb2_v4l2_buffer *dst;
+	u8 *output;
+
+	/* Return the previous picture first. */
+	vidc_dec_dt_wait(ctx);
+	if (ctx->dt_ret)
+		return ctx->dt_ret;
+	vidc_dec_stamp(&stamp, src, 2);
+	dst = vidc_dec_next_picture(ctx, &stamp);
+	if (IS_ERR(dst))
+		return PTR_ERR(dst);
+	output = vb2_plane_vaddr(&dst->vb2_buf, 0);
+	memset(output, 0x10, luma);
+	memset(output + luma, 0x80, luma / 2);
+	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	vidc_dec_source_done(ctx, src, VB2_BUF_STATE_DONE);
+	return 0;
+}
+
+/* The header of a stream: its size and the pictures the firmware needs. */
+static int vidc_dec_start(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src,
+			  const u8 *input, u32 size)
 {
 	static const struct v4l2_event source_change = {
 		.type = V4L2_EVENT_SOURCE_CHANGE,
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
 	};
-	struct vidc_ctx *ctx = container_of(work, struct vidc_ctx, work);
 	struct msm8960_vidc *vidc = ctx->vidc;
-	struct vb2_v4l2_buffer *src;
-	struct vidc_dec_result result;
-	struct vidc_dec_stamp *stamp;
-	const u8 *input, *pixels;
-	u32 size, tag;
-	int ret = -EIO;
+	struct vidc_dec_info *info = &ctx->dec_info;
+	bool known = ctx->dec_format_known;
+	int ret;
 
-	mutex_lock(&vidc->lock);
-	if (!ctx->started || ctx->failed || READ_ONCE(vidc->removing))
-		goto failed;
-	if (ctx->dec_draining) {
-		/* Every picture must be returned before the end marker. */
-		vidc_dec_dt_wait(ctx);
-		if (ctx->dt_ret) {
-			ret = ctx->dt_ret;
-			goto failed;
-		}
-		if (++ctx->dec_drain_steps > VIDC_DEC_MAX_DPB + 1) {
-			ret = -ETIMEDOUT;
-			goto failed;
-		}
-		ret = vidc_decoder_submit(vidc, ctx->instance, &ctx->session, &ctx->dec_info,
-					  NULL, 0, ctx->dec_command++, 0, true, &result);
-		/* Decode-order pictures were already returned; only the end marker remains. */
-		if (!ret && (!ctx->dec_decode_order ||
-			     (result.display_status & 7) == VIDC_DEC_DPB_EMPTY))
-			ret = vidc_dec_display(ctx, &result);
-		if (ret)
-			goto failed;
-		goto unlock;
-	}
-	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-	if (!src)
-		goto failed;
-	input = vb2_plane_vaddr(&src->vb2_buf, 0);
-	size = vb2_get_plane_payload(&src->vb2_buf, 0);
-	if (!input || ctx->dec_offset >= size)
-		goto failed;
-	if (!ctx->dec_header) {
-		bool known = ctx->dec_format_known;
-
-		ret = vidc_decoder_parse(vidc, ctx->instance, &ctx->session, input, size,
-					 &ctx->dec_info);
-		if (ret)
-			goto failed;
-		/* Preserve the existing pool only for a fixed-format seek. */
-		if (known && (ctx->dec_info.width != ctx->layout.width ||
-			      ctx->dec_info.height != ctx->layout.height)) {
-			ret = -EOPNOTSUPP;
-			goto failed;
-		}
-		ret = vidc_decoder_buffers(vidc, ctx->instance, &ctx->session, &ctx->dec_info);
-		if (ret)
-			goto failed;
-		vidc_layout_init(&ctx->layout, ctx->dec_info.width, ctx->dec_info.height);
-		ctx->stride = ctx->dec_info.width;
-		ctx->dec_offset = ctx->dec_info.header_consumed;
-		ctx->dec_format_known = true;
-		WRITE_ONCE(ctx->dec_header, true);
-		if (ctx->dec_offset == size)
-			vidc_dec_source_done(ctx, src);
-		if (!known)
-			v4l2_event_queue_fh(&ctx->fh, &source_change);
-		goto unlock;
-	}
-	input += ctx->dec_offset;
-	size -= ctx->dec_offset;
-	if (ctx->dec_input == U32_MAX - 1) {
-		ret = -EOVERFLOW;
-		goto failed;
-	}
-	tag = ctx->dec_input + 1;
-	stamp = &ctx->dec_stamps[ctx->dec_input % VIDC_DEC_MAX_DPB];
-	if (stamp->valid) {
-		ret = -ENOSPC;
-		goto failed;
-	}
-	ctx->session.dec_hold = ctx->dt_pending ? BIT(ctx->dt_slot) : 0;
-	ret = vidc_decoder_submit(vidc, ctx->instance, &ctx->session, &ctx->dec_info,
-				  input, size, ctx->dec_command++, tag, false, &result);
+	ret = vidc_decoder_parse(vidc, ctx->instance, &ctx->session, input, size, info);
 	if (ret == -ENODATA) {
-		/* No usable picture in this input (no sync point or no slice data). */
-		if (ctx->dec_decode_order) {
-			/* One picture per input: return a black one. */
-			ret = vidc_dec_emit_skipped(ctx, src);
-			if (ret)
-				goto failed;
-			goto unlock;
-		}
-		/* Display order: nothing is displayed for this input, just drop it. */
-		ctx->dec_noop_runs = 0;
-		ctx->dec_input++;
-		vidc_dec_source_done(ctx, src);
-		goto unlock;
+		vidc_dec_source_done(ctx, src, VB2_BUF_STATE_ERROR);
+		return 0;
 	}
 	if (ret)
-		goto failed;
+		return ret;
+	/* After a seek the client keeps its buffers. */
+	if (known && (info->width != ctx->layout.width || info->height != ctx->layout.height))
+		return -EOPNOTSUPP;
+	ret = vidc_decoder_buffers(vidc, ctx->instance, &ctx->session, info);
+	if (ret)
+		return ret;
+	if (!known) {
+		vidc_layout_init(&ctx->layout, info->width, info->height);
+		ctx->stride = info->width;
+		ctx->cap_stride = vidc_dec_stride(info->width);
+		ctx->cap_lines = info->height;
+	}
+	ctx->session.layout = ctx->layout;
+	ctx->dec_format_known = true;
+	WRITE_ONCE(ctx->dec_header, true);
+	ctx->dec_offset = info->header_consumed;
+	if (ctx->dec_offset == size)
+		vidc_dec_source_done(ctx, src, VB2_BUF_STATE_DONE);
+	if (!known)
+		v4l2_event_queue_fh(&ctx->fh, &source_change);
+	return 0;
+}
+
+static int vidc_dec_drain(struct vidc_ctx *ctx)
+{
+	struct vidc_dec_result result;
+	int ret;
+
+	if (++ctx->dec_drain_steps > VIDC_DEC_MAX_DPB + 1)
+		return -ETIMEDOUT;
+	ret = vidc_decoder_submit(ctx->vidc, ctx->instance, &ctx->session, &ctx->dec_info,
+				  NULL, 0, true, &result);
+	/* Decode-order pictures were already returned; only the end marker remains. */
+	if (!ret && (!ctx->dec_decode_order ||
+		     (result.display_status & 7) == VIDC_DEC_DPB_EMPTY))
+		ret = vidc_dec_display(ctx, &result);
+	return ret;
+}
+
+/* Whether these bytes hold a slice, and not only the end of the access unit. */
+static bool vidc_has_slice(const u8 *data, u32 size)
+{
+	u32 i, type;
+
+	for (i = 0; i + 3 < size; i++) {
+		if (data[i] || data[i + 1] || data[i + 2] != 1)
+			continue;
+		type = data[i + 3] & 0x1f;
+		if (type >= 1 && type <= 5)
+			return true;
+	}
+	return false;
+}
+
+static int vidc_dec_decode(struct vidc_ctx *ctx, struct vb2_v4l2_buffer *src,
+			   const u8 *input, u32 size)
+{
+	struct msm8960_vidc *vidc = ctx->vidc;
+	struct vidc_dec_result result;
+	int field, slot, ret;
+
+	if (ctx->dt_pending && !work_busy(&ctx->dt_work))
+		vidc_dec_dt_wait(ctx);
+	ret = vidc_decoder_submit(vidc, ctx->instance, &ctx->session, &ctx->dec_info,
+				  input, size, false, &result);
 	/*
 	 * DISPLAY_ONLY leaves the input unconsumed. Return the held picture,
 	 * then resubmit the same source buffer, as downstream does.
 	 */
-	if (!result.consumed && (result.decode_status & 7) == VIDC_DEC_NOOP &&
+	if (!ret && !result.consumed && (result.decode_status & 7) == VIDC_DEC_NOOP &&
 	    (result.display_status & 7) == VIDC_DEC_DISPLAY_ONLY) {
 		if (++ctx->dec_noop_runs > VIDC_DEC_MAX_DPB) {
 			dev_err(vidc->dev, "Decoder input %u made no progress after %u displays\n",
 				ctx->dec_input, ctx->dec_noop_runs - 1);
-			ret = -EIO;
-			goto failed;
+			return -EIO;
 		}
-		if (!ctx->dec_decode_order) {
-			ret = vidc_dec_display(ctx, &result);
-			if (ret)
-				goto failed;
-		}
-		goto unlock;
+		return ctx->dec_decode_order ? 0 : vidc_dec_display(ctx, &result);
 	}
 	ctx->dec_noop_runs = 0;
-	/* One complete access unit per OUTPUT buffer; reject unsupported output. */
-	if (result.consumed != size || (result.decode_status & 7) > 1 ||
+	field = ctx->dec_field;
+	ctx->dec_field = -1;
+	if (ret == -ENODATA) {
+		/* A field stayed alone. That ends its picture, and this input can be decoded. */
+		if (field >= 0 && result.error == VIDC_ERR_UNPAIRED_FIELD)
+			return 0;
+		/* No usable picture in this input, for example no sync point yet. */
+		ctx->dec_input++;
+		if (ctx->dec_decode_order && !ctx->dec_has_picture)
+			return vidc_dec_emit_skipped(ctx, src);
+		vidc_dec_source_done(ctx, src, vidc_dec_source_state(ctx));
+		return 0;
+	}
+	if (ret)
+		return ret;
+	slot = vidc_dec_slot(ctx, result.decoded_y, result.decoded_c);
+	if (slot < 0 || !result.consumed || (result.decode_status & 7) > 1 ||
 	    (result.decode_status & VIDC_DEC_DECODE_UNSUPPORTED) ||
-	    ((result.type & 7) < 1 || (result.type & 7) > 3)) {
+	    (result.type & 7) < 1 || (result.type & 7) > 3) {
 		dev_err(vidc->dev,
 			"Unsupported decoder result: input=%u consumed=%u/%u type=%#x decode=%#x display=%#x\n",
 			ctx->dec_input, result.consumed, size, result.type,
 			result.decode_status, result.display_status);
-		ret = -EOPNOTSUPP;
-		goto failed;
+		return -EOPNOTSUPP;
 	}
-	ret = vidc_dec_surface(ctx, result.decoded_y, result.decoded_c, &pixels);
-	if (ret)
-		goto failed;
-	if (ctx->dec_decode_order) {
-		ret = vidc_dec_emit_async(ctx, src, pixels, result.type);
+	/* A second field goes to the picture of the first. */
+	if (slot != field) {
+		vidc_dec_stamp(&ctx->dec_stamps[slot], src, result.type);
+		ctx->dec_has_picture = true;
+	}
+	if (!ctx->dec_decode_order) {
+		ret = vidc_dec_display(ctx, &result);
 		if (ret)
-			goto failed;
-		goto unlock;
+			return ret;
 	}
-	stamp->timestamp = src->vb2_buf.timestamp;
-	stamp->timecode = src->timecode;
-	stamp->tag = tag;
-	stamp->flags = src->flags & (V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
-	stamp->flags |= (result.type & 7) == 1 ? V4L2_BUF_FLAG_KEYFRAME :
-			(result.type & 7) == 2 ? V4L2_BUF_FLAG_PFRAME : V4L2_BUF_FLAG_BFRAME;
-	stamp->valid = true;
+	if (result.more) {
+		ctx->dec_field = slot;
+		/* It is in this input, too, or in the next one. */
+		if (vidc_has_slice(input + result.consumed, size - result.consumed)) {
+			ctx->dec_offset += result.consumed;
+			return 0;
+		}
+	}
 	ctx->dec_input++;
-	ret = vidc_dec_display(ctx, &result);
-	if (ret)
-		goto failed;
-	vidc_dec_source_done(ctx, src);
-	goto unlock;
+	if (ctx->dec_decode_order && !result.more) {
+		vidc_dec_source_done(ctx, src, VB2_BUF_STATE_ACTIVE);
+		ret = vidc_dec_emit(ctx, src, slot);
+		if (ret)
+			v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
+		return ret;
+	}
+	vidc_dec_source_done(ctx, src, vidc_dec_source_state(ctx));
+	return 0;
+}
 
-failed:
-	dev_err(vidc->dev, "V4L2 decoder input %u failed: %d\n", ctx->dec_input, ret);
-	WRITE_ONCE(ctx->failed, true);
-	vidc_ctx_end(ctx);
-	vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
-	vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
-	vidc_return_buffers(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT, VB2_BUF_STATE_ERROR);
-	vidc_return_buffers(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE, VB2_BUF_STATE_ERROR);
-unlock:
+static void vidc_dec_device_work(struct work_struct *work)
+{
+	struct vidc_ctx *ctx = container_of(work, struct vidc_ctx, work);
+	struct msm8960_vidc *vidc = ctx->vidc;
+	struct vb2_v4l2_buffer *src;
+	const u8 *input;
+	u32 size;
+	int ret = -EIO;
+
+	mutex_lock(&vidc->lock);
+	if (ctx->started && !ctx->failed && !READ_ONCE(vidc->removing))
+		ret = vidc_power_get(vidc);
+	if (!ret) {
+		ret = -EIO;
+		src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+		if (ctx->dec_draining) {
+			ret = vidc_dec_drain(ctx);
+		} else if (src) {
+			input = vb2_plane_vaddr(&src->vb2_buf, 0);
+			size = vb2_get_plane_payload(&src->vb2_buf, 0);
+			if (input && !ctx->dec_header)
+				ret = vidc_dec_start(ctx, src, input, size);
+			else if (input && ctx->dec_offset < size)
+				ret = vidc_dec_decode(ctx, src, input + ctx->dec_offset,
+						      size - ctx->dec_offset);
+		}
+		vidc_power_put(vidc);
+	}
+	if (ret) {
+		dev_err(vidc->dev, "V4L2 decoder input %u failed: %d\n", ctx->dec_input, ret);
+		vidc_ctx_fail(ctx);
+		vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
+		vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+		vidc_return_buffers(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT, VB2_BUF_STATE_ERROR);
+		vidc_return_buffers(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE, VB2_BUF_STATE_ERROR);
+	}
 	mutex_unlock(&vidc->lock);
 	v4l2_m2m_job_finish(vidc->m2m_dev, ctx->fh.m2m_ctx);
 }
@@ -2500,17 +2715,21 @@ static int vidc_queue_init(void *priv, struct vb2_queue *src,
 		struct vb2_queue *q = queues[i];
 
 		q->type = i ? V4L2_BUF_TYPE_VIDEO_CAPTURE : V4L2_BUF_TYPE_VIDEO_OUTPUT;
-		q->io_modes = VB2_MMAP | (i || ctx->decoder ? 0 : VB2_DMABUF);
+		/* Pictures may be foreign buffers. */
+		q->io_modes = VB2_MMAP | (i == ctx->decoder ? VB2_DMABUF : 0);
 		q->drv_priv = ctx;
 		q->buf_struct_size = sizeof(struct vidc_buffer);
 		q->ops = ctx->decoder ? &vidc_dec_queue_ops : &vidc_queue_ops;
-		/* Decoder pictures are exported as DMA-BUFs; the CPU only writes them. */
-		if (i && ctx->decoder)
+		/*
+		 * The encoder reads its pictures without the CPU, and decoder
+		 * pictures can be exported. See also vidc_dec_set_memory().
+		 */
+		if (i == ctx->decoder)
 			q->mem_ops = &vb2_dma_contig_memops;
 		else
 			q->mem_ops = &vb2_vmalloc_memops;
 		q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
-		q->lock = &ctx->vidc->video_lock;
+		q->lock = &ctx->lock;
 		q->dev = ctx->vidc->dev;
 		q->max_num_buffers = 32;
 		ret = vb2_queue_init(q);
@@ -2529,6 +2748,7 @@ static void vidc_device_work(struct work_struct *work)
 	struct vidc_buffer *buffer;
 	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
 	unsigned long flags;
+	u32 bitrate;
 	void *output;
 	size_t size = 0;
 	int ret = -EIO;
@@ -2544,19 +2764,28 @@ static void vidc_device_work(struct work_struct *work)
 	output = vb2_plane_vaddr(&dst->vb2_buf, 0);
 	if (!output)
 		goto failed;
-	ret = vidc_prepare_input(ctx, &src->vb2_buf);
+	ret = vidc_prepare_input(ctx, &src->vb2_buf, &picture);
 	if (ret)
 		goto failed;
+	bitrate = v4l2_ctrl_g_ctrl(ctx->bitrate);
+	if (ctx->session.params.frame_rc && bitrate != ctx->session.params.bitrate) {
+		picture.bitrate = bitrate;
+		ctx->session.params.bitrate = bitrate;
+	}
 	picture.force_keyframe = buffer->force_keyframe;
 	picture.delta = ctx->sequence ? VIDC_TIME_RESOLUTION / ctx->session.params.fps : 0;
+	ret = vidc_power_get(vidc);
+	if (ret)
+		goto failed;
 	ret = vidc_encode_picture(vidc, ctx->instance, &ctx->session, &picture);
+	vidc_power_put(vidc);
 	if (ret)
 		goto failed;
 	if (!ctx->sequence) {
-		memcpy(output, vidc->header, vidc->header_size);
-		size = vidc->header_size;
+		size = ctx->session.header_size;
+		memcpy(output, vidc_work(&ctx->session, ctx->session.layout.header), size);
 	}
-	memcpy(output + size, ctx->session.fw_buffer + ctx->session.layout.stream,
+	memcpy(output + size, vidc_work(&ctx->session, ctx->session.layout.stream),
 	       picture.size);
 	size += picture.size;
 	mutex_unlock(&vidc->lock);
@@ -2565,8 +2794,7 @@ static void vidc_device_work(struct work_struct *work)
 failed:
 	vidc_end_cpu_access(&src->vb2_buf);
 	dev_err(vidc->dev, "V4L2 picture %u failed: %d\n", ctx->sequence, ret);
-	WRITE_ONCE(ctx->failed, true);
-	vidc_ctx_end(ctx);
+	vidc_ctx_fail(ctx);
 	mutex_unlock(&vidc->lock);
 	vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
 	vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
@@ -2721,10 +2949,11 @@ static int vidc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		color = vidc_colorimetry(pix);
 		input_format = pix->pixelformat == V4L2_PIX_FMT_NV21 ?
 			       V4L2_PIX_FMT_NV21 : V4L2_PIX_FMT_NV12;
-		width = ALIGN(clamp_t(u32, pix->width, VIDC_MIN_WIDTH, VIDC_MAX_WIDTH), 16);
+		width = ALIGN(clamp_t(u32, pix->width, VIDC_MIN_WIDTH, VIDC_MAX_WIDTH), 2);
 		height = ALIGN(clamp_t(u32, pix->height, VIDC_MIN_HEIGHT, VIDC_MAX_HEIGHT), 2);
+		height = min(height, VIDC_MAX_MBS / DIV_ROUND_UP(width, 16) * 16);
 		vidc_layout_init(&l, width, height);
-		/* Pack padded input rows into the hardware stride and plane layout. */
+		/* The encoder wants multiples of 16; wider rows are packed by the CPU. */
 		stride = ALIGN(clamp_t(u32, pix->bytesperline, width, VIDC_MAX_STRIDE), 16);
 	}
 	vidc_fill_format(pix, output, &l, stride, input_format, &color);
@@ -2748,7 +2977,7 @@ static int vidc_set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		ctx->stride = f->fmt.pix.bytesperline;
 		ctx->pixelformat = f->fmt.pix.pixelformat;
 		ctx->colorimetry = vidc_colorimetry(&f->fmt.pix);
-		ret = vidc_update_level(ctx, ctx->frame_rc->val);
+		ret = vidc_update_level(ctx, ctx->frame_rc->cur.val, ctx->bitrate->cur.val);
 		mutex_unlock(ctx->controls.lock);
 	}
 	return ret;
@@ -2764,7 +2993,7 @@ static int vidc_enum_framesizes(struct file *file, void *priv,
 	f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	f->stepwise.min_width = VIDC_MIN_WIDTH;
 	f->stepwise.max_width = VIDC_MAX_WIDTH;
-	f->stepwise.step_width = 16;
+	f->stepwise.step_width = 2;
 	f->stepwise.min_height = VIDC_MIN_HEIGHT;
 	f->stepwise.max_height = VIDC_MAX_HEIGHT;
 	f->stepwise.step_height = 2;
@@ -2780,7 +3009,7 @@ static int vidc_enum_frameintervals(struct file *file, void *priv,
 	     f->pixel_format != V4L2_PIX_FMT_H264) ||
 	    f->width < VIDC_MIN_WIDTH || f->width > VIDC_MAX_WIDTH ||
 	    f->height < VIDC_MIN_HEIGHT || f->height > VIDC_MAX_HEIGHT ||
-	    !IS_ALIGNED(f->width, 16) || !IS_ALIGNED(f->height, 2))
+	    !IS_ALIGNED(f->width, 2) || !IS_ALIGNED(f->height, 2))
 		return -EINVAL;
 	f->type = V4L2_FRMIVAL_TYPE_DISCRETE;
 	f->discrete.numerator = 1;
@@ -2917,20 +3146,36 @@ static int vidc_dec_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc 
 	return 0;
 }
 
+/*
+ * Clients choose the room for an access unit. Of the pictures they choose the
+ * bytes per line and, with the height, where the chroma begins: buffers from
+ * elsewhere may have more of both than the coded size needs.
+ */
 static void vidc_dec_format(struct v4l2_format *f, u32 width, u32 height)
 {
-	bool output = V4L2_TYPE_IS_OUTPUT(f->type);
 	struct v4l2_pix_format *pix = &f->fmt.pix;
+	struct v4l2_pix_format want = *pix;
 
-	memset(pix, 0, sizeof(*pix));
-	pix->width = width;
-	pix->height = height;
-	pix->pixelformat = output ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_NV12;
-	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = output ? 0 : vidc_dec_stride(width);
-	pix->sizeimage = output ? VIDC_DEC_STREAM_SIZE :
-			 vidc_dec_stride(width) * height * 3 / 2;
-	pix->colorspace = V4L2_COLORSPACE_DEFAULT;
+	*pix = (struct v4l2_pix_format) {
+		.width = width,
+		.height = height,
+		.field = V4L2_FIELD_NONE,
+		.colorspace = V4L2_COLORSPACE_DEFAULT,
+	};
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		pix->pixelformat = V4L2_PIX_FMT_H264;
+		pix->sizeimage = want.sizeimage ?: VIDC_DEC_STREAM_DEFAULT;
+		/* Firmware refuses other sizes than powers of two. */
+		pix->sizeimage = roundup_pow_of_two(clamp_t(u32, pix->sizeimage,
+							    VIDC_DEC_STREAM_MIN,
+							    VIDC_DEC_STREAM_MAX));
+	} else {
+		pix->pixelformat = V4L2_PIX_FMT_NV12;
+		pix->height = ALIGN(clamp_t(u32, want.height, height, VIDC_MAX_HEIGHT), 2);
+		pix->bytesperline = vidc_dec_stride(clamp_t(u32, want.bytesperline, width,
+							    VIDC_MAX_STRIDE));
+		pix->sizeimage = pix->bytesperline * pix->height * 3 / 2;
+	}
 }
 
 static int vidc_dec_get_fmt(struct file *file, void *priv, struct v4l2_format *f)
@@ -2940,6 +3185,9 @@ static int vidc_dec_get_fmt(struct file *file, void *priv, struct v4l2_format *f
 	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT && f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 	mutex_lock(&ctx->vidc->lock);
+	f->fmt.pix.sizeimage = ctx->session.stream_size;
+	f->fmt.pix.bytesperline = ctx->cap_stride;
+	f->fmt.pix.height = ctx->cap_lines;
 	vidc_dec_format(f, ctx->layout.width, ctx->layout.height);
 	mutex_unlock(&ctx->vidc->lock);
 	return 0;
@@ -2947,15 +3195,22 @@ static int vidc_dec_get_fmt(struct file *file, void *priv, struct v4l2_format *f
 
 static int vidc_dec_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
+	struct vidc_ctx *ctx = vidc_file_ctx(file);
+	struct v4l2_pix_format *pix = &f->fmt.pix;
 	u32 width, height;
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE)
-		return vidc_dec_get_fmt(file, priv, f);
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+		mutex_lock(&ctx->vidc->lock);
+		vidc_dec_format(f, ctx->layout.width, ctx->layout.height);
+		mutex_unlock(&ctx->vidc->lock);
+		return 0;
+	}
 	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
-	/* OUTPUT size reserves DPB space; the stream header sets the coded size. */
-	width = ALIGN(clamp_t(u32, f->fmt.pix.width, VIDC_MIN_WIDTH, VIDC_DEC_MAX_WIDTH), 2);
-	height = ALIGN(clamp_t(u32, f->fmt.pix.height, VIDC_MIN_HEIGHT, VIDC_DEC_MAX_HEIGHT), 2);
+	/* Only a first guess: the stream header sets the coded size. */
+	width = ALIGN(clamp_t(u32, pix->width, VIDC_DEC_MIN_SIZE, VIDC_MAX_WIDTH), 2);
+	height = ALIGN(clamp_t(u32, pix->height, VIDC_DEC_MIN_SIZE, VIDC_MAX_HEIGHT), 2);
+	height = min(height, VIDC_MAX_MBS / DIV_ROUND_UP(width, 16) * 16);
 	vidc_dec_format(f, width, height);
 	return 0;
 }
@@ -2965,22 +3220,43 @@ static int vidc_dec_set_fmt(struct file *file, void *priv, struct v4l2_format *f
 	struct vidc_ctx *ctx = vidc_file_ctx(file);
 	int ret;
 
-	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT && f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
-		return -EINVAL;
-	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)))
-		return -EBUSY;
-	if (V4L2_TYPE_IS_OUTPUT(f->type) &&
-	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
-		return -EBUSY;
 	ret = vidc_dec_try_fmt(file, priv, f);
-	if (ret || !V4L2_TYPE_IS_OUTPUT(f->type))
+	if (ret)
 		return ret;
+	mutex_lock(&ctx->lock);
+	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)) ||
+	    (V4L2_TYPE_IS_OUTPUT(f->type) &&
+	     vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))) {
+		mutex_unlock(&ctx->lock);
+		return -EBUSY;
+	}
 	mutex_lock(&ctx->vidc->lock);
-	vidc_layout_init(&ctx->layout, f->fmt.pix.width, f->fmt.pix.height);
-	ctx->stride = f->fmt.pix.width;
-	ctx->dec_format_known = false;
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		vidc_layout_init(&ctx->layout, f->fmt.pix.width, f->fmt.pix.height);
+		ctx->cap_stride = vidc_dec_stride(f->fmt.pix.width);
+		ctx->cap_lines = f->fmt.pix.height;
+		ctx->session.stream_size = f->fmt.pix.sizeimage;
+		ctx->dec_format_known = false;
+	} else {
+		ctx->cap_stride = f->fmt.pix.bytesperline;
+		ctx->cap_lines = f->fmt.pix.height;
+	}
 	mutex_unlock(&ctx->vidc->lock);
+	mutex_unlock(&ctx->lock);
 	return 0;
+}
+
+/*
+ * Foreign pictures are only written by the CPU. Without a mapping for the
+ * codec they take none of the addresses that it can reach.
+ */
+static void vidc_dec_set_memory(struct vidc_ctx *ctx, u32 type, u32 memory)
+{
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+
+	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE && !vb2_is_busy(q))
+		q->mem_ops = memory == V4L2_MEMORY_DMABUF ? &vb2_vmalloc_memops :
+							     &vb2_dma_contig_memops;
 }
 
 static int vidc_dec_reqbufs(struct file *file, void *priv, struct v4l2_requestbuffers *req)
@@ -2988,13 +3264,22 @@ static int vidc_dec_reqbufs(struct file *file, void *priv, struct v4l2_requestbu
 	struct vidc_ctx *ctx = vidc_file_ctx(file);
 	int ret;
 
+	vidc_dec_set_memory(ctx, req->type, req->memory);
 	ret = v4l2_m2m_ioctl_reqbufs(file, priv, req);
 	if (!ret && req->type == V4L2_BUF_TYPE_VIDEO_OUTPUT && !req->count) {
 		mutex_lock(&ctx->vidc->lock);
+		vidc_ctx_release(ctx);
 		ctx->dec_format_known = false;
 		mutex_unlock(&ctx->vidc->lock);
 	}
 	return ret;
+}
+
+static int vidc_dec_create_bufs(struct file *file, void *priv,
+				struct v4l2_create_buffers *create)
+{
+	vidc_dec_set_memory(vidc_file_ctx(file), create->format.type, create->memory);
+	return v4l2_m2m_ioctl_create_bufs(file, priv, create);
 }
 
 static int vidc_dec_enum_framesizes(struct file *file, void *priv,
@@ -3004,11 +3289,11 @@ static int vidc_dec_enum_framesizes(struct file *file, void *priv,
 	    (f->pixel_format != V4L2_PIX_FMT_H264 && f->pixel_format != V4L2_PIX_FMT_NV12))
 		return -EINVAL;
 	f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
-	f->stepwise.min_width = VIDC_MIN_WIDTH;
-	f->stepwise.max_width = VIDC_DEC_MAX_WIDTH;
+	f->stepwise.min_width = VIDC_DEC_MIN_SIZE;
+	f->stepwise.max_width = VIDC_MAX_WIDTH;
 	f->stepwise.step_width = 2;
-	f->stepwise.min_height = VIDC_MIN_HEIGHT;
-	f->stepwise.max_height = VIDC_DEC_MAX_HEIGHT;
+	f->stepwise.min_height = VIDC_DEC_MIN_SIZE;
+	f->stepwise.max_height = VIDC_MAX_HEIGHT;
 	f->stepwise.step_height = 2;
 	return 0;
 }
@@ -3057,7 +3342,7 @@ static int vidc_dec_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd *
 		if (ctx->dec_stopping) {
 			ret = -EBUSY;
 		} else if (!v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)) {
-			ctx->dec_stopping = true;
+			WRITE_ONCE(ctx->dec_stopping, true);
 			ctx->dec_last_src = v4l2_m2m_last_src_buf(ctx->fh.m2m_ctx);
 			ctx->dec_draining = !ctx->dec_last_src;
 			ctx->dec_drain_steps = 0;
@@ -3072,15 +3357,11 @@ static int vidc_dec_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd *
 static int vidc_dec_qbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
 {
 	struct vidc_ctx *ctx = vidc_file_ctx(file);
-	bool stopped;
 
-	if (V4L2_TYPE_IS_OUTPUT(buf->type)) {
-		mutex_lock(&ctx->vidc->lock);
-		stopped = ctx->dec_stopping || v4l2_m2m_has_stopped(ctx->fh.m2m_ctx);
-		mutex_unlock(&ctx->vidc->lock);
-		if (stopped)
-			return -EPIPE;
-	}
+	/* Without the device lock, which a picture in the codec holds for its whole time. */
+	if (V4L2_TYPE_IS_OUTPUT(buf->type) &&
+	    (READ_ONCE(ctx->dec_stopping) || v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)))
+		return -EPIPE;
 	return v4l2_m2m_ioctl_qbuf(file, priv, buf);
 }
 
@@ -3105,7 +3386,7 @@ static const struct v4l2_ioctl_ops vidc_dec_ioctl_ops = {
 	.vidioc_enum_framesizes = vidc_dec_enum_framesizes,
 	.vidioc_g_selection = vidc_dec_get_selection,
 	.vidioc_reqbufs = vidc_dec_reqbufs,
-	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
+	.vidioc_create_bufs = vidc_dec_create_bufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = vidc_dec_qbuf,
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
@@ -3188,11 +3469,16 @@ static int vidc_open(struct file *file)
 	ctx->decoder = video_devdata(file) == vidc->dec_vdev;
 	vidc_layout_init(&ctx->layout, VIDC_DEFAULT_WIDTH, VIDC_DEFAULT_HEIGHT);
 	ctx->stride = VIDC_DEFAULT_WIDTH;
+	ctx->cap_stride = vidc_dec_stride(VIDC_DEFAULT_WIDTH);
+	ctx->cap_lines = VIDC_DEFAULT_HEIGHT;
+	ctx->session.stream_size = VIDC_DEC_STREAM_DEFAULT;
+	INIT_LIST_HEAD(&ctx->session.node);
+	mutex_init(&ctx->lock);
 	ctx->pixelformat = V4L2_PIX_FMT_NV12;
 	ctx->colorimetry = vidc_default_colorimetry;
 	ctx->fps = VIDC_DEFAULT_FPS;
 	INIT_WORK(&ctx->work, ctx->decoder ? vidc_dec_device_work : vidc_device_work);
-	INIT_WORK(&ctx->dt_work, vidc_dec_detile_work);
+	INIT_WORK(&ctx->dt_work, vidc_dec_copy_work);
 	spin_lock_init(&ctx->state_lock);
 	mutex_lock(&vidc->video_lock);
 	if (vidc->removing) {
@@ -3239,6 +3525,7 @@ free_controls:
 	v4l2_ctrl_handler_free(&ctx->controls);
 free_ctx:
 	mutex_unlock(&vidc->video_lock);
+	mutex_destroy(&ctx->lock);
 	kfree(ctx);
 	return ret;
 }
@@ -3249,13 +3536,18 @@ static int vidc_release(struct file *file)
 	struct msm8960_vidc *vidc = ctx->vidc;
 
 	mutex_lock(&vidc->video_lock);
+	mutex_lock(&ctx->lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+	mutex_unlock(&ctx->lock);
 	flush_work(&ctx->work);
-	flush_work(&ctx->dt_work);
+	mutex_lock(&vidc->lock);
+	vidc_ctx_release(ctx);
+	mutex_unlock(&vidc->lock);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->controls);
 	mutex_unlock(&vidc->video_lock);
+	mutex_destroy(&ctx->lock);
 	kfree(ctx);
 	return 0;
 }
@@ -3279,6 +3571,7 @@ static void vidc_free(struct kref *ref)
 		destroy_workqueue(vidc_wq);
 		vidc_wq = NULL;
 	}
+	release_firmware(vidc->image);
 	put_device(vidc->dev);
 	kfree(vidc);
 }
@@ -3376,7 +3669,6 @@ unregister:
 static void msm8960_vidc_remove(struct platform_device *pdev)
 {
 	struct msm8960_vidc *vidc = platform_get_drvdata(pdev);
-	struct vidc_ctx *ctx;
 
 	mutex_lock(&vidc->video_lock);
 	WRITE_ONCE(vidc->removing, true);
@@ -3384,13 +3676,7 @@ static void msm8960_vidc_remove(struct platform_device *pdev)
 	video_unregister_device(vidc->dec_vdev);
 	v4l2_m2m_suspend(vidc->m2m_dev);
 	mutex_lock(&vidc->lock);
-	ctx = vidc->owner;
-	if (ctx) {
-		WRITE_ONCE(ctx->failed, true);
-		vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
-		vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
-		vidc_ctx_end(ctx);
-	}
+	vidc_end_all(vidc);
 	mutex_unlock(&vidc->lock);
 	v4l2_device_unregister(&vidc->v4l2);
 	mutex_unlock(&vidc->video_lock);
@@ -3401,6 +3687,7 @@ static int msm8960_vidc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct msm8960_vidc *vidc;
 	struct iommu_domain *domain;
+	dma_addr_t fw_addr;
 	int ret;
 
 	if (!dev->pm_domain)
@@ -3416,6 +3703,7 @@ static int msm8960_vidc_probe(struct platform_device *pdev)
 		return ret;
 	mutex_init(&vidc->video_lock);
 	mutex_init(&vidc->lock);
+	INIT_LIST_HEAD(&vidc->sessions);
 	platform_set_drvdata(pdev, vidc);
 	vidc->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(vidc->base))
@@ -3434,6 +3722,17 @@ static int msm8960_vidc_probe(struct platform_device *pdev)
 	domain = iommu_get_domain_for_dev(dev);
 	if (!domain || !(domain->type & __IOMMU_DOMAIN_PAGING))
 		return dev_err_probe(dev, -ENODEV, "No translating codec IOMMU domain\n");
+	/* Foreign pictures must arrive in one piece. */
+	vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
+	/* Before all other buffers, see struct msm8960_vidc. */
+	vidc->fw = dmam_alloc_coherent(dev, VIDC_FW_SIZE + VIDC_FW_ALIGN, &vidc->fw_addr,
+				       GFP_KERNEL);
+	if (!vidc->fw)
+		return -ENOMEM;
+	/* Keep IOVA zero unused and satisfy the codec's 128 KiB alignment. */
+	fw_addr = ALIGN(vidc->fw_addr + 1, VIDC_FW_ALIGN);
+	vidc->fw += fw_addr - vidc->fw_addr;
+	vidc->fw_addr = fw_addr;
 
 	init_completion(&vidc->response);
 	vidc->irq = platform_get_irq(pdev, 0);
@@ -3452,6 +3751,8 @@ static int msm8960_vidc_probe(struct platform_device *pdev)
 	ret = pm_runtime_set_suspended(dev);
 	if (ret)
 		return ret;
+	pm_runtime_set_autosuspend_delay(dev, VIDC_IDLE_MS);
+	pm_runtime_use_autosuspend(dev);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
@@ -3462,7 +3763,7 @@ static int msm8960_vidc_probe(struct platform_device *pdev)
 	ret = pm_runtime_put_sync_suspend(dev);
 	if (ret < 0)
 		return ret;
-	/* Publish both nodes before open can claim the shared hardware. */
+	/* Publish both nodes before open can use them. */
 	mutex_lock(&vidc->video_lock);
 	ret = vidc_video_register(vidc);
 	if (ret)
