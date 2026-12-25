@@ -62,6 +62,7 @@
 #define M10MO_CAT_PARM					0x01
 #define M10MO_PARM_MON_SIZE				0x01
 #define M10MO_MON_SIZE_1440_1080			0x37
+#define M10MO_MON_SIZE_1920_1080			0x28
 #define M10MO_PARM_MON_FPS				0x02
 #define M10MO_PARM_MON_FPS_VAL_01			0x01
 #define M10MO_CAT_CAPPARM				0x0b
@@ -122,7 +123,9 @@
 #define M10MO_LENS_AF_EXECUTE				0x02
 #define M10MO_LENS_AF_EXECUTE_VAL_01			0x01
 #define M10MO_MCLK_RATE					24000000
-#define M10MO_DVDD_UV					1100000
+/* Core voltage of the image sensor behind the ISP: it depends on the maker. */
+#define M10MO_DVDD_SONY_UV				1100000
+#define M10MO_DVDD_LSI_UV				1200000
 #define TLMM_MUX_RW_CAMERA				0x200
 
 #define M10MO_FWLOADER_ADDR				0x1f
@@ -131,8 +134,21 @@
 #define TLMM_MUX_CTL_OFF				0x20b8
 
 #define M10MO_BUS_CODE					MEDIA_BUS_FMT_UYVY8_2X8
-#define M10MO_DEFAULT_WIDTH				1440
-#define M10MO_DEFAULT_HEIGHT				1080
+/* The sensor behind the ISP: every output is scaled down from all of it. */
+#define M10MO_NATIVE_WIDTH				4128
+#define M10MO_NATIVE_HEIGHT				3096
+
+/* A size of the pictures that the ISP sends. The first one is the default. */
+struct m10mo_mode {
+	u32 width;
+	u32 height;
+	u8 mon_size;
+};
+
+static const struct m10mo_mode m10mo_modes[] = {
+	{ 1440, 1080, M10MO_MON_SIZE_1440_1080 },
+	{ 1920, 1080, M10MO_MON_SIZE_1920_1080 },
+};
 
 struct m10mo_reg_val {
 	u8 cat;
@@ -142,7 +158,6 @@ struct m10mo_reg_val {
 
 /* Wait for parameter setup to complete before enabling CSI output. */
 static const struct m10mo_reg_val m10mo_setup_pre[] = {
-	{ M10MO_CAT_PARM, M10MO_PARM_MON_SIZE, M10MO_MON_SIZE_1440_1080 },
 	{ M10MO_CAT_PARM, M10MO_PARM_MON_FPS, M10MO_PARM_MON_FPS_VAL_01 },
 	{ M10MO_CAT_CAPPARM, M10MO_CAPPARM_MAIN_IMG_SIZE, M10MO_MAIN_SIZE_4128_3096 },
 	{ M10MO_CAT_CAPPARM, M10MO_CAPPARM_YUVOUT_MAIN, M10MO_CAPPARM_YUVOUT_MAIN_VAL_01 },
@@ -202,6 +217,7 @@ struct m10mo {
 	struct gpio_desc *af_enable;
 	struct gpio_desc *reset;
 	struct gpio_desc *isp_irq;
+	struct gpio_desc *sensor_detect;
 	struct clk *mclk;
 	struct clk *pll8;
 	void __iomem *tlmm;
@@ -211,6 +227,7 @@ struct m10mo {
 	struct pinctrl_state *pins_idle;
 	struct delayed_work caf_work;
 	struct media_pad pad;
+	const struct m10mo_mode *mode;
 	bool powered;
 	bool fw_running;
 	bool streaming;
@@ -262,10 +279,22 @@ static void m10mo_caf_work(struct work_struct *work)
 		schedule_delayed_work(&m->caf_work, msecs_to_jiffies(M10MO_CAF_INTERVAL_MS));
 }
 
+/*
+ * The module pulls a pin up when the sensor is from Sony and leaves it low
+ * when it is Samsung's own. Valid once the analog supply is on.
+ */
+static int m10mo_sensor_core_uv(struct m10mo *m)
+{
+	bool sony = gpiod_get_value_cansleep(m->sensor_detect) != 0;
+
+	dev_dbg(&m->i2c->dev, "%s sensor\n", sony ? "Sony" : "LSI");
+	return sony ? M10MO_DVDD_SONY_UV : M10MO_DVDD_LSI_UV;
+}
+
 static int m10mo_power_on(struct m10mo *m)
 {
 	struct device *dev = &m->i2c->dev;
-	int ret, i;
+	int ret, core_uv;
 
 	ret = regulator_enable(m->vddcore);
 	if (ret)
@@ -274,7 +303,12 @@ static int m10mo_power_on(struct m10mo *m)
 
 	gpiod_set_value_cansleep(m->ana_enable, 1);
 
-	ret = regulator_set_voltage(m->vddd, M10MO_DVDD_UV, M10MO_DVDD_UV);
+	core_uv = M10MO_DVDD_SONY_UV;
+	if (m->sensor_detect) {
+		usleep_range(M10MO_POWER_SETTLE_MIN_US, M10MO_POWER_SETTLE_MAX_US);
+		core_uv = m10mo_sensor_core_uv(m);
+	}
+	ret = regulator_set_voltage(m->vddd, core_uv, core_uv);
 	if (ret)
 		goto err_vddcore;
 	ret = regulator_enable(m->vddd);
@@ -422,6 +456,8 @@ static int m10mo_start_monitor(struct m10mo *m)
 	int i, k, try;
 
 	t0 = ktime_get();
+	m10mo_write(m, M10MO_CAT_PARM, M10MO_PARM_MON_SIZE, m->mode->mon_size);
+	usleep_range(M10MO_COMMAND_MIN_US, M10MO_COMMAND_MAX_US);
 	for (k = 0; k < ARRAY_SIZE(m10mo_setup_pre); k++) {
 		m10mo_write(m, m10mo_setup_pre[k].cat, m10mo_setup_pre[k].reg,
 			    m10mo_setup_pre[k].val);
@@ -434,7 +470,7 @@ static int m10mo_start_monitor(struct m10mo *m)
 		u8 v;
 
 		if (!m10mo_cat_read(m, M10MO_CAT_PARM, M10MO_PARM_MON_SIZE, &v) &&
-		    v == M10MO_MON_SIZE_1440_1080)
+		    v == m->mode->mon_size)
 			break;
 		usleep_range(M10MO_SETUP_POLL_MIN_US, M10MO_SETUP_POLL_MAX_US);
 	}
@@ -479,10 +515,11 @@ static int m10mo_start_monitor(struct m10mo *m)
 	return 0;
 }
 
-static void m10mo_fill_format(struct v4l2_mbus_framefmt *fmt)
+static void m10mo_fill_format(struct v4l2_mbus_framefmt *fmt,
+			      const struct m10mo_mode *mode)
 {
-	fmt->width = M10MO_DEFAULT_WIDTH;
-	fmt->height = M10MO_DEFAULT_HEIGHT;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
 	fmt->code = M10MO_BUS_CODE;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -494,7 +531,7 @@ static void m10mo_fill_format(struct v4l2_mbus_framefmt *fmt)
 static int m10mo_init_state(struct v4l2_subdev *sd,
 			    struct v4l2_subdev_state *state)
 {
-	m10mo_fill_format(v4l2_subdev_state_get_format(state, 0));
+	m10mo_fill_format(v4l2_subdev_state_get_format(state, 0), &m10mo_modes[0]);
 	return 0;
 }
 
@@ -512,10 +549,10 @@ static int m10mo_enum_frame_size(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != M10MO_BUS_CODE)
+	if (fse->index >= ARRAY_SIZE(m10mo_modes) || fse->code != M10MO_BUS_CODE)
 		return -EINVAL;
-	fse->min_width = fse->max_width = M10MO_DEFAULT_WIDTH;
-	fse->min_height = fse->max_height = M10MO_DEFAULT_HEIGHT;
+	fse->min_width = fse->max_width = m10mo_modes[fse->index].width;
+	fse->min_height = fse->max_height = m10mo_modes[fse->index].height;
 	return 0;
 }
 
@@ -526,9 +563,9 @@ static int m10mo_get_pad_format(struct v4l2_subdev *sd,
 	if (fmt->pad)
 		return -EINVAL;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
-		m10mo_fill_format(&fmt->format);
+		fmt->format = *v4l2_subdev_state_get_format(state, 0);
 	else
-		m10mo_fill_format(&fmt->format);
+		m10mo_fill_format(&fmt->format, to_m10mo(sd)->mode);
 	return 0;
 }
 
@@ -536,8 +573,45 @@ static int m10mo_set_pad_format(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_format *fmt)
 {
+	struct m10mo *m = to_m10mo(sd);
+	const struct m10mo_mode *mode =
+		v4l2_find_nearest_size(m10mo_modes, ARRAY_SIZE(m10mo_modes),
+				       width, height, fmt->format.width,
+				       fmt->format.height);
 
-	return m10mo_get_pad_format(sd, state, fmt);
+	if (fmt->pad)
+		return -EINVAL;
+	m10mo_fill_format(&fmt->format, mode);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+		*v4l2_subdev_state_get_format(state, 0) = fmt->format;
+		return 0;
+	}
+	if (m->streaming)
+		return -EBUSY;
+	m->mode = mode;
+	return 0;
+}
+
+static int m10mo_get_selection(struct v4l2_subdev *sd,
+			       struct v4l2_subdev_state *state,
+			       struct v4l2_subdev_selection *sel)
+{
+	if (sel->pad)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP:
+		sel->r.left = 0;
+		sel->r.top = 0;
+		sel->r.width = M10MO_NATIVE_WIDTH;
+		sel->r.height = M10MO_NATIVE_HEIGHT;
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static const struct v4l2_subdev_pad_ops m10mo_pad_ops = {
@@ -545,6 +619,7 @@ static const struct v4l2_subdev_pad_ops m10mo_pad_ops = {
 	.enum_frame_size = m10mo_enum_frame_size,
 	.get_fmt = m10mo_get_pad_format,
 	.set_fmt = m10mo_set_pad_format,
+	.get_selection = m10mo_get_selection,
 };
 
 static int m10mo_s_stream(struct v4l2_subdev *sd, int enable)
@@ -563,18 +638,22 @@ static int m10mo_s_stream(struct v4l2_subdev *sd, int enable)
 		if (!m->fw_running) {
 			ret = m10mo_boot(m);
 			if (ret)
-				return ret;
+				goto err_power_off;
 		}
 		ret = m10mo_start_monitor(m);
 		if (ret)
-			m10mo_power_off(m);
-		return ret;
+			goto err_power_off;
+		return 0;
 	}
 
 	m->streaming = false;
 	cancel_delayed_work_sync(&m->caf_work);
 	m10mo_power_off(m);
 	return 0;
+
+err_power_off:
+	m10mo_power_off(m);
+	return ret;
 }
 
 static const struct v4l2_subdev_video_ops m10mo_video_ops = {
@@ -648,6 +727,7 @@ static int m10mo_probe(struct i2c_client *client)
 	if (!m)
 		return -ENOMEM;
 	m->i2c = client;
+	m->mode = &m10mo_modes[0];
 
 	m->vddcore = devm_regulator_get(dev, "vddcore");
 	if (IS_ERR(m->vddcore))
@@ -673,6 +753,10 @@ static int m10mo_probe(struct i2c_client *client)
 	m->isp_irq = devm_gpiod_get(dev, "isp-irq", GPIOD_IN);
 	if (IS_ERR(m->isp_irq))
 		return dev_err_probe(dev, PTR_ERR(m->isp_irq), "isp-irq\n");
+	m->sensor_detect = devm_gpiod_get_optional(dev, "sensor-detect", GPIOD_IN);
+	if (IS_ERR(m->sensor_detect))
+		return dev_err_probe(dev, PTR_ERR(m->sensor_detect),
+				     "sensor-detect\n");
 
 	m->mclk = devm_clk_get(dev, "mclk");
 	if (IS_ERR(m->mclk))

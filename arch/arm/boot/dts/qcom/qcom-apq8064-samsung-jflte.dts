@@ -516,6 +516,7 @@
 		af-enable-gpios = <&pm8921_gpio 15 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&pm8921_gpio 6 GPIO_ACTIVE_HIGH>;
 		isp-irq-gpios = <&pm8921_gpio 24 GPIO_ACTIVE_HIGH>;
+		sensor-detect-gpios = <&pm8921_gpio 12 GPIO_ACTIVE_HIGH>;
 
 		clocks = <&mmcc CAMCLK0_CLK>;
 		clock-names = "mclk";
@@ -523,7 +524,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_mclk0_state>, <&cam_reset_state>,
 			    <&cam_ana_en_state>, <&cam_af_en_state>,
-			    <&cam_isp_int_state>;
+			    <&cam_isp_int_state>, <&cam_sensor_det_state>;
 
 		/* Sensor is mounted rotated; userland rotates via the
 		 * standard camera controls. 90 shows upside-down in Plasma
@@ -1451,6 +1452,14 @@
 	/* M10MO ISP interrupt (downstream gpio_in_param: input, no pull). */
 	cam_isp_int_state: cam-isp-int-state {
 		pins = "gpio24";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		input-enable;
+		bias-disable;
+		power-source = <PM8921_GPIO_S4>;
+	};
+
+	cam_sensor_det_state: cam-sensor-det-state {
+		pins = "gpio12";
 		function = PMIC_GPIO_FUNC_NORMAL;
 		input-enable;
 		bias-disable;
