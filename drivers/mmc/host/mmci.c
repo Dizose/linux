@@ -1289,6 +1289,19 @@ static void mmci_start_data(struct mmci_host *host, struct mmc_data *data)
 
 	timeout = data->timeout_clks + (unsigned int)clks;
 
+	/*
+	 * jflte: the eMMC (016G94) misses the CSD-derived read timeout under
+	 * load (MCI_DATATIMEOUT on CMD18 at both 64 and 48 MHz, which once
+	 * ended with a corrupted userdata superblock). The vendor msm_sdcc
+	 * driver doubled the computed value; also give at least 500 ms.
+	 */
+	if (variant->qcom_dml) {
+		unsigned long long t = 2ULL * clks + data->timeout_clks;
+
+		t = max_t(unsigned long long, t, host->cclk / 2);
+		timeout = min_t(unsigned long long, t, U32_MAX);
+	}
+
 	base = host->base;
 	writel(timeout, base + MMCIDATATIMER);
 	writel(host->size, base + MMCIDATALENGTH);
@@ -1456,8 +1469,12 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 			success = 0;
 		}
 
-		dev_dbg(mmc_dev(host->mmc), "MCI ERROR IRQ, status 0x%08x at 0x%08x\n",
-			status_err, success);
+		/* jflte: visible, to find the cause of the eMMC DMA errors */
+		dev_warn_ratelimited(mmc_dev(host->mmc),
+			"MCI ERROR IRQ, status 0x%08x at 0x%08x of %u, CMD%u, clk %u Hz\n",
+			status_err, success, data->blksz * data->blocks,
+			data->mrq && data->mrq->cmd ? data->mrq->cmd->opcode : 0,
+			host->mmc->actual_clock);
 		if (status_err & MCI_DATACRCFAIL) {
 			/* Last block was not successful */
 			success -= 1;

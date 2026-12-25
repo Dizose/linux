@@ -1054,6 +1054,13 @@
 
 /* eMMC */
 &sdcc1 {
+	/*
+	 * High Speed eMMC is 52 MHz at most. SDC1_CLK has no 52 MHz step and
+	 * rounds up to 64 MHz, which gave read data timeouts (MCI status
+	 * 0x8 on CMD18), DMA errors and a corrupted userdata superblock on
+	 * 2026-12-20. The stock kernel ran this mode at 48 MHz.
+	 */
+	max-frequency = <48000000>;
 	vmmc-supply = <&pm8921_l5>;
 	vqmmc-supply = <&pm8921_s4>;
 
