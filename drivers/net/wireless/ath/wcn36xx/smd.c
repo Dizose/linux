@@ -1820,6 +1820,24 @@ static int wcn36xx_smd_config_bss_rsp(struct wcn36xx *wcn,
 	return 0;
 }
 
+/*
+ * Riva's firmware starts the timer of its rate control only while its count of
+ * networks is zero. The count goes up with every CONFIG_BSS, updates included,
+ * but down only once, with DELETE_BSS. From the second connection on everything
+ * would be sent at 1 Mbit/s until the chip has been in BMPS once, and that never
+ * happens in AP mode or with power saving switched off. This command of the
+ * firmware's debug interface ("Enable/Disable periodic RA") starts the timer in
+ * any case.
+ */
+#define WCN36XX_RIVA_DUMP_PERIODIC_RA	206
+
+static void wcn36xx_smd_start_rate_control(struct wcn36xx *wcn)
+{
+	if (!wcn->is_pronto)
+		wcn36xx_smd_dump_cmd_req(wcn, WCN36XX_RIVA_DUMP_PERIODIC_RA,
+					 1, 0, 0, 0);
+}
+
 int wcn36xx_smd_config_bss(struct wcn36xx *wcn, struct ieee80211_vif *vif,
 			   struct ieee80211_sta *sta, const u8 *bssid,
 			   bool update)
@@ -1847,6 +1865,8 @@ int wcn36xx_smd_config_bss(struct wcn36xx *wcn, struct ieee80211_vif *vif,
 
 out:
 	mutex_unlock(&wcn->hal_mutex);
+	if (!ret)
+		wcn36xx_smd_start_rate_control(wcn);
 	return ret;
 }
 
