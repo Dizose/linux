@@ -6,6 +6,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -24,6 +25,34 @@ struct mdp4_plane {
 	enum mdp4_pipe pipe;
 };
 #define to_mdp4_plane(x) container_of(x, struct mdp4_plane, base)
+
+#define YUV2RGB(y, rv, gu, gv, bu, black) {				\
+	.type = CSC_YUV2RGB,						\
+	.matrix = {							\
+		(y), 0,           (rv) & 0xffff,			\
+		(y), (gu) & 0xffff, (gv) & 0xffff,			\
+		(y), (bu) & 0xffff, 0,					\
+	},								\
+	.pre_bias = { -(black) & 0xffff, 0xff80, 0xff80 },		\
+	.pre_clamp = { 0x00, 0xff, 0x00, 0xff, 0x00, 0xff },		\
+	.post_clamp = { 0x00, 0xff, 0x00, 0xff, 0x00, 0xff },		\
+}
+
+/* In 1/512. By default the first one, as in mdp_get_default_csc_cfg(). */
+static const struct csc_cfg mdp4_yuv2rgb[][DRM_COLOR_RANGE_MAX] = {
+	[DRM_COLOR_YCBCR_BT601] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] =
+			YUV2RGB(596, 817, -201, -416, 1033, 16),
+		[DRM_COLOR_YCBCR_FULL_RANGE] =
+			YUV2RGB(512, 718, -176, -366, 907, 0),
+	},
+	[DRM_COLOR_YCBCR_BT709] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] =
+			YUV2RGB(596, 918, -109, -273, 1082, 16),
+		[DRM_COLOR_YCBCR_FULL_RANGE] =
+			YUV2RGB(512, 806, -96, -240, 950, 0),
+	},
+};
 
 /* MDP format helper functions */
 static inline
@@ -67,6 +96,19 @@ static int mdp4_plane_install_properties(struct drm_plane *plane)
 		[VG3] = 3,
 		[VG4] = 4,
 	};
+	int ret;
+
+	if (pipe_supports_yuv(mdp4_pipe_caps(mdp4_plane->pipe))) {
+		ret = drm_plane_create_color_properties(plane,
+				BIT(DRM_COLOR_YCBCR_BT601) |
+				BIT(DRM_COLOR_YCBCR_BT709),
+				BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+				BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+				DRM_COLOR_YCBCR_BT601,
+				DRM_COLOR_YCBCR_LIMITED_RANGE);
+		if (ret)
+			return ret;
+	}
 
 	/* Keep primary planes at the base stage and preserve overlay defaults. */
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY)
@@ -213,7 +255,7 @@ static void mdp4_plane_set_scanout(struct drm_plane *plane,
 }
 
 static void mdp4_write_csc_config(struct mdp4_kms *mdp4_kms,
-		enum mdp4_pipe pipe, struct csc_cfg *csc)
+		enum mdp4_pipe pipe, const struct csc_cfg *csc)
 {
 	int i;
 
@@ -353,11 +395,12 @@ static int mdp4_plane_mode_set(struct drm_plane *plane,
 			MDP4_PIPE_SRC_UNPACK_ELEM3(format->element[3]));
 
 	if (MSM_FORMAT_IS_YUV(format)) {
-		struct csc_cfg *csc = mdp_get_default_csc_cfg(CSC_YUV2RGB);
+		const struct drm_plane_state *pstate = plane->state;
 
 		op_mode |= MDP4_PIPE_OP_MODE_SRC_YCBCR;
 		op_mode |= MDP4_PIPE_OP_MODE_CSC_EN;
-		mdp4_write_csc_config(mdp4_kms, pipe, csc);
+		mdp4_write_csc_config(mdp4_kms, pipe,
+			&mdp4_yuv2rgb[pstate->color_encoding][pstate->color_range]);
 	}
 
 	mdp4_write(mdp4_kms, REG_MDP4_PIPE_OP_MODE(pipe), op_mode);
