@@ -666,6 +666,69 @@
 	status = "okay";
 };
 
+/*
+ * The Android firmware goes to 1674 MHz at 75 C, 1350 MHz at 80 C, 1026 MHz at
+ * 85 C, 810 MHz at 90 C, 594 MHz at 95 C and 384 MHz at 100 C. Three steps stay
+ * below that: 1350, 810 and 384 MHz are the cooling states 5, 10 and 14. With
+ * the single limit of the SoC file at 70 C the CPUs sat at 384 MHz whenever
+ * there was work to do.
+ */
+#define JF_COOL(min, max)						\
+	<&cpu0 min max>, <&cpu1 min max>, <&cpu2 min max>, <&cpu3 min max>
+
+#define JF_HEAT_LIMITS(zone, hot, very_hot)			\
+	zone {								\
+		trips {							\
+			hot: trip2 {					\
+				temperature = <85000>;			\
+				hysteresis = <5000>;			\
+				type = "passive";			\
+			};						\
+									\
+			very_hot: trip3 {				\
+				temperature = <95000>;			\
+				hysteresis = <5000>;			\
+				type = "passive";			\
+			};						\
+		};							\
+									\
+		cooling-maps {						\
+			map0 {						\
+				cooling-device = JF_COOL(THERMAL_NO_LIMIT, 5); \
+			};						\
+									\
+			map1 {						\
+				trip = <&hot>;				\
+				cooling-device = JF_COOL(5, 10);	\
+			};						\
+									\
+			map2 {						\
+				trip = <&very_hot>;			\
+				cooling-device = JF_COOL(10, THERMAL_NO_LIMIT); \
+			};						\
+		};							\
+	}
+
+/ {
+	thermal-zones {
+		JF_HEAT_LIMITS(cpu1-thermal, cpu_hot1, cpu_very_hot1);
+		JF_HEAT_LIMITS(cpu2-thermal, cpu_hot2, cpu_very_hot2);
+		JF_HEAT_LIMITS(cpu3-thermal, cpu_hot3, cpu_very_hot3);
+	};
+};
+
+&cpu_alert1 {
+	temperature = <75000>;
+};
+
+&cpu_alert2 {
+	temperature = <75000>;
+};
+
+&cpu_alert3 {
+	temperature = <75000>;
+};
+
 /* the L2 cache at its full rate, as 3.4 with the CPUs above 1 GHz */
 &kraitcc {
 	samsung,l2-khz = <1134000>;
