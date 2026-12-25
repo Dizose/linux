@@ -158,7 +158,17 @@ static const struct dma_fence_ops drm_crtc_fence_ops;
 
 static struct drm_crtc *fence_to_crtc(struct dma_fence *fence)
 {
-	BUG_ON(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops);
+	const struct dma_fence_ops *ops = rcu_access_pointer(fence->ops);
+
+	/*
+	 * These fences have no release or wait callback, so signalling clears
+	 * ->ops.  A name query (dma_fence_driver_name(), sync_file info) that
+	 * read ->ops just before the fence signalled then finds NULL here.
+	 * That is harmless: ->extern_lock still points into the CRTC, which
+	 * outlives its fences.  As a BUG_ON this race panicked the kernel from
+	 * an app's RenderThread doing SYNC_IOC_FILE_INFO on a present fence.
+	 */
+	WARN_ON_ONCE(ops && ops != &drm_crtc_fence_ops);
 	return container_of(fence->extern_lock, struct drm_crtc, fence_lock);
 }
 
