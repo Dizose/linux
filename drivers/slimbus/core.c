@@ -16,6 +16,11 @@
 
 static DEFINE_IDA(ctrl_ida);
 
+bool slim_is_jfvelte(void)
+{
+	return of_machine_is_compatible("samsung,jfvelte");
+}
+
 static const struct slim_device_id *slim_match(const struct slim_device_id *id,
 					       const struct slim_device *sbdev)
 {
@@ -545,6 +550,8 @@ int slim_device_report_present(struct slim_controller *ctrl,
 		ret = 0;
 	} else {
 		ret = slim_device_alloc_laddr(sbdev, true);
+		if (!ret)
+			*laddr = sbdev->laddr;
 	}
 
 	put_device(&sbdev->dev);

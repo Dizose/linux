@@ -1347,8 +1347,15 @@ static int camss_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto err_irq_off;
 
-	camss_vfe_reload_writers(cam);
-	writel(camss_vfe_reg_update_value(cam), cam->vfe + VFE_REG_UPDATE_CMD);
+	/*
+	 * camss_vfe_config() already armed both RDI planes before stream-on.
+	 * On jfvelte the M10MO may be partway through a frame by the time
+	 * s_stream returns. Do not reload its line counters mid-frame.
+	 */
+	if (cam->input || !of_machine_is_compatible("samsung,jfvelte")) {
+		camss_vfe_reload_writers(cam);
+		writel(camss_vfe_reg_update_value(cam), cam->vfe + VFE_REG_UPDATE_CMD);
+	}
 
 	return 0;
 

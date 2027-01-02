@@ -24,6 +24,7 @@
 #define HS_PHY_GENCONFIG		0x009c
 #define HS_PHY_TXFIFO_IDLE_FORCE_DIS	BIT(4)
 
+#define HSIC_SYS_CLK_HOST_DEV_GATE_EN	BIT(13)
 #define HS_PHY_GENCONFIG_2		0x00a0
 #define HS_PHY_SESS_VLD_CTRL_EN		BIT(7)
 #define HS_PHY_ULPI_TX_PKT_EN_CLR_FIX	BIT(19)
@@ -351,6 +352,11 @@ static int ci_hdrc_msm_notify_event(struct ci_hdrc *ci, unsigned event)
 			writel_relaxed(val, msm_ci->base + HS_PHY_SEC_CTRL);
 		}
 
+		/* Keep the HSIC link clocked during ULPI calibration. */
+		if (msm_ci->hsic)
+			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
+					HSIC_SYS_CLK_HOST_DEV_GATE_EN, 0);
+
 		ret = phy_init(ci->phy);
 		if (ret)
 			return ret;
@@ -497,6 +503,18 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
 	ret = devm_reset_controller_register(&pdev->dev, &ci->rcdev);
 	if (ret)
 		return ret;
+
+	/* APQ8064 HSIC needs the PHY clock already at link reset. */
+	if (of_property_match_string(pdev->dev.of_node, "clock-names",
+				     "hsic-phy") >= 0) {
+		clk = devm_clk_get_enabled(&pdev->dev, "hsic-phy");
+		if (IS_ERR(clk))
+			return PTR_ERR(clk);
+		clk = devm_clk_get_enabled(&pdev->dev, "hsic-cal");
+		if (IS_ERR(clk))
+			return PTR_ERR(clk);
+		ci->pdata.flags |= CI_HDRC_APQ8064_HSIC;
+	}
 
 	ret = clk_prepare_enable(ci->fs_clk);
 	if (ret)

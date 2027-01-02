@@ -19,6 +19,14 @@ config CPU_FREQ
 
 if CPU_FREQ
 
+config JF_TOUCH_BOOST
+	tristate "Short RMI touch boost for Samsung Galaxy S4"
+	depends on ARCH_QCOM && INPUT && OF && PM_SLEEP
+	help
+	  Request an 810 MHz minimum on CPU0 and CPU1 on direct RMI contact
+	  for 80 ms. Leave idle, hotplug and maximum limits to the platform.
+	  Build as a module for loading after Android has finished booting.
+
 config CPU_FREQ_GOV_ATTR_SET
 	bool
 

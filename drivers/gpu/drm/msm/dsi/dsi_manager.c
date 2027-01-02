@@ -345,6 +345,10 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 
 	DBG("id=%d", id);
 
+	/* A failed standalone pre-enable already unwound the PHY and IRQ. */
+	if (!is_bonded_dsi && !msm_dsi->phy_enabled)
+		return;
+
 	/*
 	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
 	 * It is safe to call dsi_mgr_phy_disable() here because a single PHY

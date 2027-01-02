@@ -11,6 +11,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/errno.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -2536,6 +2537,21 @@ static int usb_enumerate_device(struct usb_device *udev)
 						err);
 			return err;
 		}
+	}
+
+	/*
+	 * On jfvelte the embedded MDM9215 boot ROM can wedge EP0 on
+	 * GET_DESCRIPTOR(STRING, 0) after a warm reset. Only the download
+	 * stage needs this quirk. Keep the operating modem and external
+	 * USB devices on the normal enumeration path.
+	 */
+	if (le16_to_cpu(udev->descriptor.idVendor) == 0x05c6 &&
+	    le16_to_cpu(udev->descriptor.idProduct) == 0x9008 &&
+	    udev->parent == udev->bus->root_hub && udev->portnum == 1 &&
+	    !strcmp(dev_name(udev->bus->sysdev), "12510000.usb") &&
+	    of_machine_is_compatible("samsung,jfvelte")) {
+		udev->string_langid = -1;
+		dev_info(&udev->dev, "HSIC boot ROM: omit optional strings\n");
 	}
 
 	/* read the standard strings and cache them if present */

@@ -136,6 +136,29 @@ static const u8 lsi_acl_off[] = {
 	0x55, 0x00,
 };
 
+static bool magna_octa_is_lsi_i(const struct magna_octa *ctx)
+{
+	return ctx->controller == MAGNA_OCTA_CONTROLLER_LSI &&
+	       ctx->panel_id == 0x428047;
+}
+
+/*
+ * The jf stock driver checks D7 after F0, not just DA/DB/DC.
+ * Session opt-in for the 40 80 47 timing block only. Do not select
+ * the 42 80 47 brightness policy or alter the native boot mode.
+ */
+static bool jf_lsi_timing;
+module_param(jf_lsi_timing, bool, 0600);
+static bool jf_lsi_ready;
+module_param(jf_lsi_ready, bool, 0400);
+
+static bool jf_lsi_trial(const struct magna_octa *ctx)
+{
+	return ctx->panel_id == 0x408047 &&
+	       ctx->controller == MAGNA_OCTA_CONTROLLER_LSI &&
+	       READ_ONCE(jf_lsi_ready) && READ_ONCE(jf_lsi_timing);
+}
+
 static int magna_octa_read_panel_id(struct magna_octa *ctx, u8 *id1, u8 *id2,
 				    u8 *id3)
 {
@@ -143,16 +166,16 @@ static int magna_octa_read_panel_id(struct magna_octa *ctx, u8 *id1, u8 *id2,
 	int ret;
 
 	ret = mipi_dsi_dcs_read(dsi, 0xda, id1, 1);
-	if (ret < 0)
-		return dev_err_probe(&dsi->dev, ret, "failed to read panel ID1\n");
+	if (ret != 1)
+		return dev_err_probe(&dsi->dev, ret < 0 ? ret : -EIO, "failed to read panel ID1\n");
 
 	ret = mipi_dsi_dcs_read(dsi, 0xdb, id2, 1);
-	if (ret < 0)
-		return dev_err_probe(&dsi->dev, ret, "failed to read panel ID2\n");
+	if (ret != 1)
+		return dev_err_probe(&dsi->dev, ret < 0 ? ret : -EIO, "failed to read panel ID2\n");
 
 	ret = mipi_dsi_dcs_read(dsi, 0xdc, id3, 1);
-	if (ret < 0)
-		return dev_err_probe(&dsi->dev, ret, "failed to read panel ID3\n");
+	if (ret != 1)
+		return dev_err_probe(&dsi->dev, ret < 0 ? ret : -EIO, "failed to read panel ID3\n");
 
 	ctx->panel_id = (*id1 << 16) | (*id2 << 8) | *id3;
 	ctx->revision = magna_octa_classify_revision(ctx->panel_id);
@@ -236,6 +259,19 @@ static int magna_octa_read_magna_mtp(struct magna_octa *ctx)
 	if (ret < 0)
 		return ret;
 
+	if (ctx->board_controller == MAGNA_OCTA_CONTROLLER_LSI &&
+	    ctx->panel_id == 0x408047 && of_machine_is_compatible("samsung,jfvelte")) {
+		u8 id[3] = {};
+		bool ready;
+
+		ret = mipi_dsi_dcs_read(ctx->dsi, 0xd7, id, sizeof(id));
+		ready = ret == 3 && (id[0] == 0x40 || id[0] == 0x42) &&
+			id[1] == 0x80 && id[2] == 0x47;
+		WRITE_ONCE(jf_lsi_ready, ready);
+		dev_info(&ctx->dsi->dev, "jf-lsi: D7=%3ph len=%d revI=%u\n",
+			 id, ret, ready);
+	}
+
 	ret = magna_octa_write_buffer(ctx, magna_test_key_on3,
 				      sizeof(magna_test_key_on3),
 				      "mtp key on3");
@@ -305,7 +341,10 @@ static int magna_octa_prepare_revf_dimming(struct magna_octa *ctx)
 static int magna_octa_write_lsi_brightness(struct magna_octa *ctx)
 {
 	struct magna_octa_lsi_state next = { .gamma = { 0xCA } };
+	/* Initial TSET used by Samsung for rev I, before the first latch. */
+	static const u8 tset[] = { 0xb8, 0x38, 0x07, 0x30, 0, 0x28, 0x19, 0x02 };
 	bool configured = ctx->lsi_configured;
+	bool initial = !configured && magna_octa_is_lsi_i(ctx);
 	size_t aor_len, elvss_len;
 	int ret;
 
@@ -325,6 +364,14 @@ static int magna_octa_write_lsi_brightness(struct magna_octa *ctx)
 		ret = magna_octa_write_buffer(ctx, magna_test_key_on1,
 					      sizeof(magna_test_key_on1),
 					      "brightness key on1");
+		if (ret < 0)
+			return ret;
+	}
+
+	/* Cold start and wake use CA/B2/B6/B5/55/B8/F7 before display on. */
+	if (initial) {
+		ret = magna_octa_write_buffer(ctx, next.gamma, sizeof(next.gamma),
+					      "initial LSI gamma");
 		if (ret < 0)
 			return ret;
 	}
@@ -359,8 +406,12 @@ static int magna_octa_write_lsi_brightness(struct magna_octa *ctx)
 	}
 
 	/* The update command also applies a new AOR or ELVSS value. */
-	ret = magna_octa_write_buffer(ctx, next.gamma, sizeof(next.gamma),
-				      "generated gamma");
+	if (initial)
+		ret = magna_octa_write_buffer(ctx, tset, sizeof(tset),
+					      "initial LSI temperature compensation");
+	else
+		ret = magna_octa_write_buffer(ctx, next.gamma, sizeof(next.gamma),
+					      "generated gamma");
 	if (ret < 0)
 		return ret;
 
@@ -370,6 +421,8 @@ static int magna_octa_write_lsi_brightness(struct magna_octa *ctx)
 	if (ret < 0)
 		return ret;
 
+	if (initial)
+		dev_info_once(&ctx->dsi->dev, "LSI rev I brightness latched\n");
 	ctx->lsi_state = next;
 	ctx->lsi_configured = true;
 
@@ -524,6 +577,48 @@ static void magna_octa_reset(struct magna_octa *ctx)
 	usleep_range(7000, 8000);
 }
 
+/*
+ * The LSI panel with ID 42 80 47 uses the rev I display control sequence.
+ * The DSI host sends six lines before active video and ten after it.
+ * Match the panel to that mode after both a cold start and sleep-out.
+ * Leave transmission errors non-fatal so the previous wake path still
+ * brings the panel up if it rejects the optional timing commands.
+ */
+static void magna_octa_wait_sleep_out(struct magna_octa *ctx)
+{
+	static const u8 ltps[][2] = {
+		{ 0xb0, 0x20 }, { 0xcb, 0x04 },
+		{ 0xb0, 0x02 }, { 0xcb, 0x10 },
+	};
+	static const u8 display_control[] = { 0xf2, 0x00, 0x06, 0x0a };
+	unsigned int i;
+	int ret;
+
+	if (!magna_octa_is_lsi_i(ctx) && !jf_lsi_trial(ctx)) {
+		msleep(120);
+		return;
+	}
+
+	msleep(20);
+	ret = magna_octa_write_buffer(ctx, magna_test_key_on1,
+				      sizeof(magna_test_key_on1), "LSI timing key");
+	for (i = 0; !ret && i < ARRAY_SIZE(ltps); i++)
+		ret = magna_octa_write_buffer(ctx, ltps[i], sizeof(ltps[i]),
+					      "LSI LTPS setup");
+	if (!ret)
+		ret = magna_octa_write_buffer(ctx, display_control,
+					      sizeof(display_control), "LSI display control");
+	if (!ret)
+		ret = magna_octa_write_buffer(ctx, lsi_gamma_update,
+					      sizeof(lsi_gamma_update), "LSI timing update");
+	if (ctx->panel_id == 0x408047)
+		dev_info(&ctx->dsi->dev, "jf-lsi: revI LTPS F2=00-06-0a rc=%d\n", ret);
+	else if (!ret)
+		dev_info_once(&ctx->dsi->dev, "LSI display control set for 6/10 lines\n");
+
+	msleep(100);
+}
+
 static int magna_octa_prepare(struct drm_panel *panel)
 {
 	struct magna_octa *ctx = to_magna_octa(panel);
@@ -539,8 +634,12 @@ static int magna_octa_prepare(struct drm_panel *panel)
 
 	if (!ctx->panel_id_valid) {
 		ret = magna_octa_read_panel_id(ctx, &id1, &id2, &id3);
-		if (ret < 0)
-			return ret;
+		if (ret < 0) {
+			msleep(20);
+			ret = magna_octa_read_panel_id(ctx, &id1, &id2, &id3);
+			if (ret < 0)
+				return ret;
+		}
 
 		ctx->panel_id_valid = true;
 	}
@@ -549,13 +648,21 @@ static int magna_octa_prepare(struct drm_panel *panel)
 	if (ret < 0)
 		return ret;
 
+	if (magna_octa_is_lsi_i(ctx) || jf_lsi_trial(ctx)) {
+		/* Do not leave the factory MTP command page unlocked. */
+		static const u8 key_off[] = { 0xfc, 0xa5, 0xa5 };
+
+		magna_octa_write_buffer(ctx, key_off, sizeof(key_off),
+					"LSI MTP key off");
+	}
+
 	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
 	if (ret < 0)
 		return dev_err_probe(&dsi->dev, ret, "failed to exit sleep mode\n");
 
 	ctx->sleeping = false;
 	ctx->prepared = true;
-	msleep(120);
+	magna_octa_wait_sleep_out(ctx);
 	ctx->lsi_configured = false;
 
 	return 0;
@@ -573,8 +680,17 @@ static int magna_octa_enable(struct drm_panel *panel)
 					     "failed to exit sleep mode\n");
 
 		ctx->sleeping = false;
-		msleep(120);
+		magna_octa_wait_sleep_out(ctx);
 		ctx->lsi_configured = false;
+	}
+
+	if (magna_octa_is_lsi_i(ctx)) {
+		/* The backlight is still blanked here. Use its requested level. */
+		ctx->brightness = READ_ONCE(ctx->backlight->props.brightness);
+		ctx->luminance = magna_octa_dimming_luminance(ctx->brightness);
+		ret = magna_octa_write_lsi_brightness(ctx);
+		if (ret < 0)
+			dev_warn(&ctx->dsi->dev, "retry LSI gamma on backlight enable\n");
 	}
 
 	ret = mipi_dsi_dcs_set_display_on(ctx->dsi);

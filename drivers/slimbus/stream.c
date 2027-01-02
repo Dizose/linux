@@ -326,6 +326,12 @@ static int slim_mgr_stream_prepare(struct slim_stream_runtime *rt,
 		i++;
 	}
 
+	/* A remote endpoint (e.g. the external modem) owns its side of
+	 * each channel. Only the codec needs a local CONNECT in enable().
+	 */
+	if (rt->mgr_port == SLIM_MGR_PORT_NONE)
+		return 0;
+
 	/*
 	 * Connect the manager-side data ports during prepare so that the DMA
 	 * channel (e.g. the Qualcomm BAM pipe) is already allocated by the time
@@ -451,6 +457,8 @@ static int slim_mgr_stream_unprepare(struct slim_stream_runtime *stream)
 			if (!ret)
 				ret = err;
 		}
+		if (stream->mgr_port == SLIM_MGR_PORT_NONE)
+			continue;
 		err = slim_disconnect_mgr_port(stream, stream->mgr_port + i);
 		if (err && !ret)
 			ret = err;
@@ -462,6 +470,300 @@ static int slim_mgr_stream_unprepare(struct slim_stream_runtime *stream)
 	stream->ports = NULL;
 	stream->num_ports = 0;
 
+	return ret;
+}
+
+/*
+ * jfvelte's MDM9215 asks for the whole Voice Stub schedule during
+ * ENABLE_DEVICES, before the call service can mute and start the uplink.
+ * RX owns all three slots. Only TX START may connect the two Tabla sources.
+ * There is one Tabla and one exclusive Voice Stub PCM on this machine.
+ * The lock covers both PCM lifetimes, outside the scheduler locks.
+ */
+static DEFINE_MUTEX(slim_mdm_lock);
+static struct slim_stream_runtime *slim_mdm_rx, *slim_mdm_tx;
+
+static bool slim_mdm_stream(struct slim_stream_runtime *rt)
+{
+	const struct slim_eaddr *ea = &rt->dev->e_addr;
+
+	return rt->dev->ctrl->mgr_data_ports &&
+		(!strcmp(rt->name, "slim-mdm-rx") ||
+		 !strcmp(rt->name, "slim-mdm-tx")) &&
+		ea->manf_id == 0x217 && ea->prod_code == 0x60 &&
+		ea->dev_index == 1 && !ea->instance &&
+		slim_is_jfvelte();
+}
+
+static int slim_mdm_prepare(struct slim_stream_runtime *rt,
+			    struct slim_stream_config *cfg)
+{
+	unsigned int channels[] = { 134, 135, 143 };
+	struct slim_stream_config group = *cfg;
+	int ret;
+
+	if (!cfg->chs || cfg->mgr_port != SLIM_MGR_PORT_NONE ||
+	    cfg->rate != 48000 || cfg->bps != 16 ||
+	    rt->dev->ctrl->a_framer->superfreq != 4000)
+		return -EINVAL;
+
+	guard(mutex)(&slim_mdm_lock);
+	if (!strcmp(rt->name, "slim-mdm-tx")) {
+		if (cfg->direction != SNDRV_PCM_STREAM_CAPTURE ||
+		    cfg->port_mask != (BIT(6) | BIT(7)) || cfg->ch_count != 2 ||
+		    cfg->chs[0] != 134 || cfg->chs[1] != 135)
+			return -EINVAL;
+		if (slim_mdm_tx)
+			return -EBUSY;
+		if (!slim_mdm_rx || slim_mdm_rx->dev != rt->dev ||
+		    slim_mdm_rx->ports[2].state != SLIM_PORT_CONFIGURED)
+			return -ENOLINK;
+		/* No borrowed port pointers, DMA, or channel definitions. */
+		slim_mdm_tx = rt;
+		return 0;
+	}
+
+	if (cfg->direction != SNDRV_PCM_STREAM_PLAYBACK ||
+	    cfg->port_mask != BIT(15) || cfg->ch_count != 1 || cfg->chs[0] != 143)
+		return -EINVAL;
+	if (slim_mdm_rx)
+		return -EBUSY;
+
+	/* Manager prepare walks the port mask in ascending order. */
+	group.port_mask |= BIT(6) | BIT(7);
+	group.chs = channels;
+	group.ch_count = ARRAY_SIZE(channels);
+	ret = slim_mgr_stream_prepare(rt, &group);
+	if (ret)
+		return ret;
+	rt->ports[0].direction = SLIM_PORT_SOURCE;
+	rt->ports[1].direction = SLIM_PORT_SOURCE;
+	slim_mdm_rx = rt;
+	return 0;
+}
+
+/* Queue the complete group or discard our partial marks on allocation
+ * failure. Reconfiguring a subset would leave an asymmetric voice link.
+ */
+static int slim_mdm_group(struct slim_stream_runtime *rx, enum slim_ch_control op)
+{
+	struct slim_device *dev = rx->dev;
+	struct slim_pending_ch *p, *next;
+	struct list_head *marks;
+	int i, ret;
+
+	for (i = 0; i < rx->num_ports; i++) {
+		ret = slim_control_ch(dev, rx->ports[i].ch.id, op);
+		if (ret)
+			goto undo;
+	}
+	return slim_reconfigure_now(dev);
+
+undo:
+	marks = op == SLIM_CH_ACTIVATE ? &dev->mark_define : &dev->mark_removal;
+	mutex_lock(&dev->ctrl->lock);
+	list_for_each_entry_safe(p, next, marks, pending) {
+		int j;
+
+		for (j = 0; j < i; j++) {
+			if (p->chan != rx->ports[j].ch.id)
+				continue;
+			list_del(&p->pending);
+			kfree(p);
+			break;
+		}
+	}
+	mutex_unlock(&dev->ctrl->lock);
+	return ret;
+}
+
+/* Disconnecting an endpoint must not change its scheduler channel state.
+ * Keep the port marked on failure for a retry during owner teardown.
+ */
+static int slim_mdm_disconnect(struct slim_stream_runtime *rx, int first, int last)
+{
+	int i, ret = 0;
+
+	for (i = last; i >= first; i--) {
+		struct slim_port *port = &rx->ports[i];
+		struct slim_port endpoint = { .id = port->id };
+		int err;
+
+		if (port->state == SLIM_PORT_DISCONNECTED)
+			continue;
+		err = slim_disconnect_port(rx, &endpoint);
+		if (!err)
+			port->state = SLIM_PORT_DISCONNECTED;
+		else if (!ret)
+			ret = err;
+	}
+	return ret;
+}
+
+static int slim_mdm_broadcast(struct slim_controller *ctrl, u8 mc,
+			      const u8 *data, u8 len)
+{
+	struct slim_val_inf msg = { .num_bytes = len, .wbuf = data };
+	DEFINE_SLIM_BCAST_TXN(txn, mc, len + 3, 0, &msg);
+
+	return slim_do_transfer(ctrl, &txn);
+}
+
+/*
+ * A newly connected PGD did not observe the original channel setup.
+ * Replay only the current schedule, never queue a second reference via
+ * slim_control_ch(). Use committed offsets, not temporary scheduler data.
+ * Caller holds ctrl->lock and must leave the controller TX mutex free.
+ */
+int slim_mdm_refresh_locked(struct slim_controller *ctrl, u8 mask)
+{
+	static const u8 ids[] = { 134, 135, 143 };
+	u8 content[ARRAY_SIZE(ids)][4], channel[ARRAY_SIZE(ids)][4];
+	unsigned int i;
+	int ret, end;
+
+	lockdep_assert_held(&ctrl->lock);
+	if (!mask)
+		return 0;
+	if (mask & ~GENMASK(2, 0))
+		return -EINVAL;
+	if (!ctrl->mgr_data_ports || !slim_is_jfvelte() ||
+	    ctrl->clkgear < SLIM_MIN_CLK_GEAR || ctrl->clkgear > SLIM_MAX_CLK_GEAR)
+		return -ENODEV;
+
+	/* All three must be live. Ordinary media capture also uses 134. */
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		const struct slim_channel *ch = ctrl->sched.ch_map[ids[i]];
+		u32 exp, sd;
+
+		if (!ch || ch->id != ids[i] || ch->state != SLIM_CH_STATE_ACTIVE ||
+		    ch->coeff != SLIM_COEFF_3 || ch->rootexp != 2 ||
+		    ch->prot != SLIM_PROTO_ISO || ch->prrate != 0x83 ||
+		    ch->bps != 16 || ch->seglen != 4 || !ch->def ||
+		    ch->offset >= ch->interval)
+			return -ENOLINK;
+
+		content[i][0] = ch->id;
+		content[i][1] = ch->prrate;
+		content[i][2] = ch->data_fmt | (ch->aux_fmt << 4);
+		content[i][3] = ch->bps / SLIM_SLOT_LEN_BITS;
+
+		/* Same CC3 segment distribution as slim_reconfigure_now(). */
+		exp = ch->rootexp + SLIM_MAX_CLK_GEAR - ctrl->clkgear;
+		sd = ((ch->offset << exp) & 0x1ff) | 0x200;
+		sd = (sd >> exp) | 0xc00;
+		channel[i][0] = ch->id;
+		channel[i][1] = sd & 0xff;
+		channel[i][2] = (sd >> 8) | (ch->prot << 4);
+		channel[i][3] = ch->seglen;
+	}
+
+	ret = slim_mdm_broadcast(ctrl, SLIM_MSG_MC_BEGIN_RECONFIGURATION, NULL, 0);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		if (!(mask & BIT(i)))
+			continue;
+		ret = slim_mdm_broadcast(ctrl, SLIM_MSG_MC_NEXT_DEFINE_CONTENT,
+					 content[i], 4);
+		if (ret)
+			goto finish;
+		ret = slim_mdm_broadcast(ctrl, SLIM_MSG_MC_NEXT_ACTIVATE_CHANNEL,
+					 content[i], 1);
+		if (ret)
+			goto finish;
+	}
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		if (!(mask & BIT(i)))
+			continue;
+		ret = slim_mdm_broadcast(ctrl, SLIM_MSG_MC_NEXT_DEFINE_CHANNEL,
+					 channel[i], 4);
+		if (ret)
+			break;
+	}
+finish:
+	/* Close even a short replay. Everything sent was already active. */
+	end = slim_mdm_broadcast(ctrl, SLIM_MSG_MC_RECONFIGURE_NOW, NULL, 0);
+	return ret ?: end;
+}
+EXPORT_SYMBOL_GPL(slim_mdm_refresh_locked);
+
+static int slim_mdm_enable(struct slim_stream_runtime *rt)
+{
+	struct slim_stream_runtime *rx;
+	bool tx;
+	int first, last, i, ret;
+
+	guard(mutex)(&slim_mdm_lock);
+	rx = slim_mdm_rx;
+	tx = rt == slim_mdm_tx;
+	if (!rx || (!tx && rt != rx))
+		return -ENOLINK;
+	if (tx && rx->ports[2].state != SLIM_PORT_CONFIGURED)
+		return -ENOLINK;
+
+	first = tx ? 0 : 2;
+	last = tx ? 1 : 2;
+	for (i = first; i <= last; i++)
+		if (rx->ports[i].state != SLIM_PORT_DISCONNECTED)
+			return -EBUSY;
+	for (i = first; i <= last; i++) {
+		ret = slim_mgr_connect_port_channel(rx, &rx->ports[i]);
+		if (ret)
+			goto rollback;
+	}
+	if (tx) {
+		struct slim_controller *ctrl = rx->dev->ctrl;
+
+		guard(mutex)(&ctrl->sched.m_reconf);
+		guard(mutex)(&ctrl->lock);
+		ret = slim_mdm_refresh_locked(ctrl, BIT(0) | BIT(1));
+	} else {
+		ret = slim_mdm_group(rx, SLIM_CH_ACTIVATE);
+	}
+	if (ret)
+		goto rollback;
+	for (i = first; i <= last; i++)
+		rx->ports[i].state = SLIM_PORT_CONFIGURED;
+	return 0;
+
+rollback:
+	slim_mdm_disconnect(rx, first, last);
+	return ret;
+}
+
+static int slim_mdm_stop(struct slim_stream_runtime *rt)
+{
+	struct slim_stream_runtime *rx;
+	int ret, err;
+
+	guard(mutex)(&slim_mdm_lock);
+	rx = slim_mdm_rx;
+	if (!rx || (rt != rx && rt != slim_mdm_tx))
+		return 0;
+
+	/* Also handle owner-first close or process death. Stale TX handles
+	 * cannot connect to another RX session or release its schedule.
+	 */
+	slim_mdm_tx = NULL;
+	ret = slim_mdm_disconnect(rx, 0, 1);
+	if (rt != rx)
+		return ret;
+
+	if (rx->ports[2].state == SLIM_PORT_CONFIGURED) {
+		err = slim_mdm_group(rx, SLIM_CH_REMOVE);
+		if (err)
+			ret = ret ?: err;
+	}
+	err = slim_mdm_disconnect(rx, 2, 2);
+	ret = ret ?: err;
+	slim_sched_unprepare(rx);
+	kfree(rx->ports);
+	rx->ports = NULL;
+	rx->num_ports = 0;
+	slim_mdm_rx = NULL;
+	if (ret)
+		dev_err(&rt->dev->dev, "Voice Stub teardown failed: %d\n", ret);
 	return ret;
 }
 
@@ -482,6 +784,8 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	struct slim_port *port;
 	int num_ports, i, port_id, prrate;
 
+	if (slim_mdm_stream(rt))
+		return slim_mdm_prepare(rt, cfg);
 	if (ctrl->mgr_data_ports)
 		return slim_mgr_stream_prepare(rt, cfg);
 
@@ -640,6 +944,8 @@ int slim_stream_enable(struct slim_stream_runtime *stream)
 	struct slim_controller *ctrl = stream->dev->ctrl;
 	int ret, i;
 
+	if (slim_mdm_stream(stream))
+		return slim_mdm_enable(stream);
 	if (ctrl->mgr_data_ports)
 		return slim_mgr_stream_enable(stream);
 
@@ -696,6 +1002,8 @@ int slim_stream_disable(struct slim_stream_runtime *stream)
 	struct slim_controller *ctrl = stream->dev->ctrl;
 	int ret, i;
 
+	if (slim_mdm_stream(stream))
+		return slim_mdm_stop(stream);
 	if (ctrl->mgr_data_ports)
 		return slim_mgr_stream_disable(stream);
 
@@ -734,6 +1042,8 @@ int slim_stream_unprepare(struct slim_stream_runtime *stream)
 	struct slim_controller *ctrl = stream->dev->ctrl;
 	int i;
 
+	if (slim_mdm_stream(stream))
+		return slim_mdm_stop(stream);
 	if (ctrl->mgr_data_ports)
 		return slim_mgr_stream_unprepare(stream);
 
@@ -767,6 +1077,8 @@ int slim_stream_free(struct slim_stream_runtime *stream)
 {
 	struct slim_device *sdev = stream->dev;
 
+	if (slim_mdm_stream(stream))
+		slim_mdm_stop(stream);
 	spin_lock(&sdev->stream_list_lock);
 	list_del(&stream->node);
 	spin_unlock(&sdev->stream_list_lock);

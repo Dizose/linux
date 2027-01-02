@@ -4,6 +4,7 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/of.h>
 #include "msm_gpu.h"
 #include "msm_gpu_trace.h"
 
@@ -154,6 +155,10 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 	 */
 	priv->gpu_devfreq_config.upthreshold = 50;
 	priv->gpu_devfreq_config.downdifferential = 10;
+
+	/* jfvelte keeps the A320 powered to avoid hangs after power collapse. */
+	if (gpu->a320_power_collapse && of_machine_is_compatible("samsung,jfvelte"))
+		priv->gpu_clamp_to_idle = true;
 
 	mutex_init(&df->lock);
 	df->suspended = true;
@@ -366,10 +371,16 @@ static void msm_devfreq_idle_work(struct kthread_work *work)
 void msm_devfreq_idle(struct msm_gpu *gpu)
 {
 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+	struct msm_drm_private *priv = gpu->dev->dev_private;
+	unsigned int delay_ms = 1;
 
 	if (!has_devfreq(gpu))
 		return;
 
-	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(1),
+	/* Avoid an OPP transition between frames of the same animation. */
+	if (gpu->a320_power_collapse && READ_ONCE(priv->gpu_clamp_to_idle))
+		delay_ms = 100;
+
+	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(delay_ms),
 			       HRTIMER_MODE_REL);
 }

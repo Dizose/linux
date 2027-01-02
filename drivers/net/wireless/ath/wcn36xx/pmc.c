@@ -16,15 +16,25 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/jiffies.h>
+
 #include "wcn36xx.h"
 
-#define WCN36XX_BMPS_FAIL_THREHOLD 3
+#define WCN36XX_BMPS_FAIL_LIMIT 4
+#define WCN36XX_BMPS_RETRY_DELAY (5 * HZ)
 
 int wcn36xx_pmc_enter_bmps_state(struct wcn36xx *wcn,
 				 struct ieee80211_vif *vif)
 {
 	int ret = 0;
 	struct wcn36xx_vif *vif_priv = wcn36xx_vif_to_priv(vif);
+
+	if (wcn->is_jfvelte && vif_priv->bmps_retry_after) {
+		if (time_before(jiffies, vif_priv->bmps_retry_after))
+			return -EAGAIN;
+		vif_priv->bmps_retry_after = 0;
+	}
+
 	/* TODO: Make sure the TX chain clean */
 	wcn36xx_dxe_sleep(wcn, &wcn->chip_bmps);
 	ret = wcn36xx_smd_enter_bmps(wcn, vif);
@@ -42,9 +52,20 @@ int wcn36xx_pmc_enter_bmps_state(struct wcn36xx *wcn,
 		wcn36xx_err("Can not enter BMPS!\n");
 		wcn36xx_dxe_wake(wcn, &wcn->chip_bmps);
 
-		if (vif_priv->bmps_fail_ct++ == WCN36XX_BMPS_FAIL_THREHOLD) {
-			ieee80211_connection_loss(vif);
+		if (++vif_priv->bmps_fail_ct >= WCN36XX_BMPS_FAIL_LIMIT) {
 			vif_priv->bmps_fail_ct = 0;
+			if (wcn->is_jfvelte) {
+				/*
+				 * Riva can reject sleep while traffic still
+				 * flows. Stay awake and let the normal beacon
+				 * monitor and STA deletion detect link loss.
+				 */
+				vif_priv->bmps_retry_after =
+					jiffies + WCN36XX_BMPS_RETRY_DELAY;
+				pr_info_ratelimited("BMPS deferred, keeping link awake\n");
+			} else {
+				ieee80211_connection_loss(vif);
+			}
 		}
 	}
 	return ret;

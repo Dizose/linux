@@ -11,12 +11,15 @@
  * a mono PCM stream is replicated to both channels, a stereo stream is
  * de-interleaved and one channel is driven per port.
  *
+ * Playback keeps two half-period DMA blocks queued per port. This covers
+ * one ALSA period, leaving the other period for the producer to refill.
  * Capture is mono, from the codec's SLIM TX7 port. The DMA writes straight
  * into the PCM buffer, one period per descriptor.
  */
 
 #include <linux/atomic.h>
 #include <linux/dma-mapping.h>
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -51,11 +54,16 @@ struct apq8064_slim_runtime {
 	unsigned int nports;	/* SLIM ports in use, one DMA channel each */
 	unsigned int mgr_port;	/* first manager data port */
 	bool capture;
+	bool voice;
 	unsigned int pos;
-	unsigned int submit_pos;
+	unsigned int submit_pos; /* capture only */
+	snd_pcm_uframes_t next_frame; /* playback cursor, wraps at ALSA boundary */
+	unsigned int next_buf;	/* playback DMA ping-pong index */
+	bool refill_pair;	/* delayed completion left one descriptor queued */
+	unsigned int half_done;	/* playback halves since last full period */
 	unsigned int period_bytes;
 	unsigned int buffer_bytes;
-	unsigned int ch_bytes;	/* per-channel bytes per period */
+	unsigned int ch_bytes;	/* per-channel bytes per DMA descriptor */
 	dma_addr_t l_dma[2];
 	dma_addr_t r_dma[2];
 	void *l_virt[2];
@@ -65,6 +73,54 @@ struct apq8064_slim_runtime {
 	bool prepared;
 	bool enabled;
 };
+
+/*
+ * MDM9215 and Tabla exchange samples directly on SLIMbus. ALSA holds
+ * the duplex session open and clocks the codec. There are no AP samples
+ * and no BAM descriptors. Reserve TX7 exclusively against normal capture.
+ */
+static bool apq8064_voice_link(struct snd_soc_pcm_runtime *rtd)
+{
+	return !strcmp(rtd->dai_link->cpus[0].dai_name, APQ8064_VOICE_DAI);
+}
+
+static const struct snd_pcm_hardware apq8064_voice_hardware = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_48000,
+	.rate_min = 48000,
+	.rate_max = 48000,
+	.channels_min = 1,
+	.channels_max = 2,
+	.period_bytes_min = 1920,
+	.period_bytes_max = 3840,
+	.periods_min = 2,
+	.periods_max = 2,
+	.buffer_bytes_max = 7680,
+};
+
+static int apq8064_voice_open(struct apq8064_slim_runtime *sr)
+{
+	struct snd_pcm_runtime *rt = sr->substream->runtime;
+	unsigned int n = sr->capture ? 2 : 1;
+
+	rt->hw = apq8064_voice_hardware;
+	rt->hw.channels_min = rt->hw.channels_max = n;
+	rt->hw.period_bytes_min = rt->hw.period_bytes_max = 1920 * n;
+	rt->hw.buffer_bytes_max = 3840 * n;
+	sr->channels[0] = sr->capture ? 134 : 143;
+	if (sr->capture)
+		sr->channels[1] = 135;
+	sr->config.rate = 48000;
+	sr->config.bps = 16;
+	sr->config.ch_count = n;
+	sr->config.chs = sr->channels;
+	sr->config.port_mask = sr->capture ? BIT(6) | BIT(7) : BIT(15);
+	sr->config.direction = sr->substream->stream;
+	sr->config.mgr_port = SLIM_MGR_PORT_NONE;
+	rt->private_data = sr;
+	return 0;
+}
 
 static void apq8064_slim_dma_done(struct apq8064_slim_runtime *sr,
 				  unsigned int ch)
@@ -86,38 +142,49 @@ static void apq8064_slim_dma_done_r(void *cookie)
 }
 
 /*
- * Split the interleaved 16-bit stereo period at @offset into the
- * de-interleaved left and right buffers @buf.
+ * The application can start playback with only a single ALSA period
+ * committed. Never copy the uncommitted part of a short write or tail.
+ * Keep advancing through silence so a half period cannot stall draining.
+ * Use the absolute ALSA frame cursor, not the modulo-buffer offset: that
+ * distinguishes a full buffer from an empty one, even across a wrap.
  */
-static void apq8064_slim_deinterleave(struct apq8064_slim_runtime *sr,
-				      unsigned int offset, unsigned int buf)
+static void apq8064_slim_fill_block(struct apq8064_slim_runtime *sr,
+				    unsigned int buf)
 {
-	struct snd_pcm_runtime *runtime = sr->substream->runtime;
-	const int16_t *src = (const int16_t *)(runtime->dma_area + offset);
-	int16_t *l = sr->l_virt[buf];
-	int16_t *r = sr->r_virt[buf];
-	unsigned int frames = sr->ch_bytes / 2;
-	unsigned int i;
+	struct snd_pcm_runtime *rt = sr->substream->runtime;
+	snd_pcm_uframes_t appl = smp_load_acquire(&rt->control->appl_ptr);
+	snd_pcm_uframes_t avail = 0;
+	unsigned int frames = sr->ch_bytes / sizeof(s16);
+	const s16 *src = (const s16 *)rt->dma_area;
+	unsigned int index = sr->next_frame % rt->buffer_size;
+	s16 *left = sr->l_virt[buf], *right = sr->r_virt[buf];
+	unsigned int valid, i;
 
-	for (i = 0; i < frames; i++) {
-		l[i] = src[2 * i];
-		r[i] = src[2 * i + 1];
+	if (appl < rt->boundary) {
+		avail = appl >= sr->next_frame ? appl - sr->next_frame :
+			rt->boundary - sr->next_frame + appl;
+		/* The producer is behind this block, not a wrap ahead. */
+		if (avail > rt->buffer_size)
+			avail = 0;
 	}
-}
+	valid = min_t(snd_pcm_uframes_t, avail, frames);
+	for (i = 0; i < valid; i++) {
+		unsigned int sample = index * sr->nchannels;
 
-/*
- * Copy the mono period at @offset into both the left and right buffers
- * @buf so the SLIM transport always carries two identical channels.
- */
-static void apq8064_slim_mono_fill(struct apq8064_slim_runtime *sr,
-				   unsigned int offset, unsigned int buf)
-{
-	struct snd_pcm_runtime *runtime = sr->substream->runtime;
-	const int16_t *src = (const int16_t *)(runtime->dma_area + offset);
-	unsigned int frames = sr->ch_bytes / 2;
+		left[i] = src[sample];
+		right[i] = sr->nchannels == 1 ? left[i] : src[sample + 1];
+		if (++index == rt->buffer_size)
+			index = 0;
+	}
+	if (valid < frames) {
+		memset(left + valid, 0, (frames - valid) * sizeof(*left));
+		memset(right + valid, 0, (frames - valid) * sizeof(*right));
+	}
 
-	memcpy(sr->l_virt[buf], src, frames * sizeof(int16_t));
-	memcpy(sr->r_virt[buf], src, frames * sizeof(int16_t));
+	sr->next_buf ^= 1;
+	sr->next_frame += frames;
+	if (sr->next_frame >= rt->boundary)
+		sr->next_frame -= rt->boundary;
 }
 
 static int apq8064_slim_submit(struct apq8064_slim_runtime *sr,
@@ -135,11 +202,8 @@ static int apq8064_slim_submit(struct apq8064_slim_runtime *sr,
 					   apq8064_slim_dma_done_l, sr);
 	}
 
-	buf = offset / sr->period_bytes;
-	if (sr->nchannels == 1)
-		apq8064_slim_mono_fill(sr, offset, buf);
-	else
-		apq8064_slim_deinterleave(sr, offset, buf);
+	buf = sr->next_buf;
+	apq8064_slim_fill_block(sr, buf);
 
 	sg_init_table(&sg, 1);
 	sg_dma_address(&sg) = sr->l_dma[buf];
@@ -169,11 +233,32 @@ static void apq8064_slim_elapsed_work(struct work_struct *work)
 		snd_pcm_period_elapsed(sr->substream);
 }
 
+/*
+ * A delayed interrupt may retire both descriptors across an ALSA period
+ * boundary. In that case the producer has not yet been notified that it
+ * can refill the next period. Queue only its predecessor's final half,
+ * then restore the pair when that half completes. The DMA queue never
+ * waits for userspace, even for an incomplete final period.
+ */
+static unsigned int apq8064_slim_account(struct apq8064_slim_runtime *sr,
+					unsigned int complete,
+					unsigned int *refill)
+{
+	unsigned int halves = sr->half_done + complete;
+
+	*refill = complete + sr->refill_pair;
+	sr->refill_pair = (halves == 3);
+	if (sr->refill_pair)
+		*refill = 1;
+	sr->half_done = halves % 2;
+	return halves / 2;
+}
+
 static void apq8064_slim_period_work(struct work_struct *work)
 {
 	struct apq8064_slim_runtime *sr =
 		container_of(work, struct apq8064_slim_runtime, period_work);
-	unsigned int complete, pos;
+	unsigned int complete, periods, refill, pos;
 	int i, ret;
 
 	if (!READ_ONCE(sr->running))
@@ -188,21 +273,36 @@ static void apq8064_slim_period_work(struct work_struct *work)
 	for (i = 0; i < sr->nports; i++)
 		atomic_sub(complete, &sr->pending[i]);
 
-	pos = (READ_ONCE(sr->pos) + complete * sr->period_bytes) %
-		sr->buffer_bytes;
-	WRITE_ONCE(sr->pos, pos);
+	periods = complete;
+	refill = complete;
+	if (!sr->capture) {
+		/* Never reuse a DMA slot until both ports finished its block. */
+		if (complete + sr->refill_pair > ARRAY_SIZE(sr->l_dma)) {
+			WRITE_ONCE(sr->error, -EPIPE);
+			queue_work(system_highpri_wq, &sr->elapsed_work);
+			return;
+		}
+		periods = apq8064_slim_account(sr, complete, &refill);
+	}
+	if (periods) {
+		pos = (READ_ONCE(sr->pos) + periods * sr->period_bytes) %
+			sr->buffer_bytes;
+		WRITE_ONCE(sr->pos, pos);
+	}
 
 	/* Replenish DMA before an elapsed notification can take the PCM lock. */
-	for (i = 0; i < complete; i++) {
+	for (i = 0; i < refill; i++) {
 		ret = apq8064_slim_submit(sr, sr->submit_pos);
 		if (ret) {
 			WRITE_ONCE(sr->error, ret);
 			break;
 		}
-		sr->submit_pos = (sr->submit_pos + sr->period_bytes) %
-				sr->buffer_bytes;
+		if (sr->capture)
+			sr->submit_pos = (sr->submit_pos + sr->period_bytes) %
+						sr->buffer_bytes;
 	}
-	queue_work(system_highpri_wq, &sr->elapsed_work);
+	if (periods || READ_ONCE(sr->error))
+		queue_work(system_highpri_wq, &sr->elapsed_work);
 }
 
 /* Called with the PCM stream lock held: never wait for elapsed_work here. */
@@ -210,6 +310,15 @@ static int apq8064_slim_stop(struct apq8064_slim_runtime *sr)
 {
 	unsigned int i;
 	int ret = 0;
+
+	if (sr->voice) {
+		if (sr->prepared) {
+			ret = slim_stream_unprepare(sr->stream);
+			pm_runtime_put_autosuspend(sr->dma_dev);
+		}
+		sr->prepared = sr->enabled = false;
+		return ret;
+	}
 
 	WRITE_ONCE(sr->running, false);
 	cancel_work_sync(&sr->period_work);
@@ -236,6 +345,8 @@ static int apq8064_slim_sync_stop(struct snd_soc_component *component,
 {
 	struct apq8064_slim_runtime *sr = substream->runtime->private_data;
 
+	if (sr->voice)
+		return 0;
 	/* ALSA invokes sync_stop outside the stream lock. */
 	cancel_work_sync(&sr->period_work);
 	cancel_work_sync(&sr->elapsed_work);
@@ -252,7 +363,7 @@ static const struct snd_pcm_hardware apq8064_slim_hardware = {
 	.rate_max = 48000,
 	.channels_min = 1,
 	.channels_max = 2,
-	/* Two queued periods cover host workqueue scheduling latency. */
+	/* Two ALSA periods, each split into two DMA descriptors per port. */
 	.period_bytes_min = 32768,
 	.period_bytes_max = 32768,
 	.periods_min = 2,
@@ -286,7 +397,16 @@ static int apq8064_slim_open(struct snd_soc_component *component,
 	struct slim_device *sdev = to_slim_device(codec->dev);
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct apq8064_slim_runtime *sr;
+	struct snd_soc_pcm_runtime *other;
+	bool voice = apq8064_voice_link(rtd);
 	int ret;
+
+	/* soc_pcm_open and soc_pcm_close hold the same card PCM mutex. */
+	for_each_card_rtds(rtd->card, other) {
+		if (voice != apq8064_voice_link(other) &&
+		    snd_soc_dai_active(snd_soc_rtd_to_cpu(other, 0)))
+			return -EBUSY;
+	}
 
 	sr = kzalloc_obj(*sr);
 	if (!sr)
@@ -295,6 +415,9 @@ static int apq8064_slim_open(struct snd_soc_component *component,
 	sr->ctrl = sdev->ctrl;
 	sr->dma_dev = sdev->dev.parent;
 	sr->capture = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
+	sr->voice = voice;
+	if (voice)
+		return apq8064_voice_open(sr);
 	if (sr->capture) {
 		sr->channels[0] = APQ8064_SLIM_SCH_TX;
 		sr->nports = 1;
@@ -373,6 +496,16 @@ static int apq8064_slim_hw_params(struct snd_soc_component *component,
 
 	if (sr->stream)
 		return -EBUSY;
+	if (sr->voice) {
+		sr->stream = slim_stream_allocate(sdev, sr->capture ?
+						  "mdm-tx" : "mdm-rx");
+		if (IS_ERR(sr->stream)) {
+			ret = PTR_ERR(sr->stream);
+			sr->stream = NULL;
+			return ret;
+		}
+		return 0;
+	}
 	sr->nchannels = params_channels(params);
 	sr->period_bytes = params_period_bytes(params);
 	sr->buffer_bytes = params_buffer_bytes(params);
@@ -396,6 +529,11 @@ static int apq8064_slim_hw_params(struct snd_soc_component *component,
 		return 0;
 	}
 
+	/* Keep the public ALSA geometry unchanged for mono and stereo. */
+	if ((sr->nchannels != 1 && sr->nchannels != 2) ||
+	    sr->buffer_bytes != 2 * sr->period_bytes || sr->ch_bytes % 16)
+		return -EINVAL;
+	sr->ch_bytes /= 2;
 	buf_size = sr->ch_bytes;
 	for (i = 0; i < 2; i++) {
 		sr->l_virt[i] = dma_alloc_coherent(sr->dma_dev,
@@ -443,7 +581,7 @@ static int apq8064_slim_hw_free(struct snd_soc_component *component,
 		sr->stream = NULL;
 	}
 	apq8064_slim_free_bufs(sr);
-	if (!sr->capture)
+	if (!sr->capture && !sr->voice)
 		snd_pcm_set_runtime_buffer(substream, NULL);
 	return ret;
 }
@@ -461,9 +599,18 @@ static int apq8064_slim_prepare(struct snd_soc_component *component,
 		if (ret)
 			return ret;
 	}
+	if (sr->voice) {
+		/* No BAM allocation to hold the controller awake for us. */
+		ret = pm_runtime_resume_and_get(sr->dma_dev);
+		if (ret < 0)
+			return ret;
+	}
 	ret = slim_stream_prepare(sr->stream, &sr->config);
-	if (ret)
+	if (ret) {
+		if (sr->voice)
+			pm_runtime_put_autosuspend(sr->dma_dev);
 		return ret;
+	}
 	sr->prepared = true;
 	return 0;
 }
@@ -482,13 +629,40 @@ static int apq8064_slim_trigger(struct snd_soc_component *component,
 			return -EINVAL;
 		if (sr->enabled)
 			return 0;
+		if (sr->voice) {
+			ret = slim_stream_enable(sr->stream);
+			if (ret)
+				goto stop;
+			sr->enabled = true;
+			return 0;
+		}
 		WRITE_ONCE(sr->pos, 0);
+		if (!sr->capture) {
+			struct snd_pcm_runtime *rt = substream->runtime;
+
+			if (!rt->dma_area || !rt->buffer_size ||
+			    rt->boundary < 2 * rt->buffer_size ||
+			    frames_to_bytes(rt, rt->buffer_size) != sr->buffer_bytes)
+				return -EINVAL;
+			sr->next_frame = READ_ONCE(rt->status->hw_ptr);
+			if (sr->next_frame >= rt->boundary)
+				return -EINVAL;
+			sr->half_done = 0;
+			sr->refill_pair = false;
+			sr->next_buf = 0;
+			WRITE_ONCE(sr->pos, frames_to_bytes(rt,
+				   sr->next_frame % rt->buffer_size));
+		}
 		WRITE_ONCE(sr->error, 0);
 		sr->submit_pos = 0;
 		atomic_set(&sr->pending[0], 0);
 		atomic_set(&sr->pending[1], 0);
 		WRITE_ONCE(sr->running, true);
 
+		/*
+		 * Capture queues the entire ring. Playback queues exactly two
+		 * blocks (one ALSA period) and uses its own frame cursor.
+		 */
 		for (offset = 0; offset < sr->buffer_bytes;
 		     offset += sr->period_bytes) {
 			ret = apq8064_slim_submit(sr, offset);
@@ -539,6 +713,9 @@ static int apq8064_slim_pcm_new(struct snd_soc_component *component,
 {
 	struct slim_device *sdev = to_slim_device(snd_soc_rtd_to_codec(rtd, 0)->dev);
 
+	if (apq8064_voice_link(rtd))
+		return snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
+						      NULL, 7680, 7680);
 	return snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV,
 					      sdev->dev.parent, 65536, 65536);
 }
@@ -576,6 +753,23 @@ struct snd_soc_dai_driver apq8064_slim_dais[APQ8064_SLIM_NUM_DAIS] = {
 			.formats = SNDRV_PCM_FMTBIT_S16_LE,
 			.channels_min = 1,
 			.channels_max = 1,
+		},
+	},
+	{
+		.name = APQ8064_VOICE_DAI,
+		.playback = {
+			.stream_name = "CPU Voice Playback",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+		},
+		.capture = {
+			.stream_name = "CPU Voice Capture",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 2,
+			.channels_max = 2,
 		},
 	},
 };

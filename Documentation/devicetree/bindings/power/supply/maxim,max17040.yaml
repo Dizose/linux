@@ -11,6 +11,17 @@ maintainers:
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      required: [io-channel-names]
+      properties:
+        io-channel-names:
+          items:
+            - const: temp-raw
+    then:
+      required: ["samsung,temperature-adc-table", io-channels]
+    else:
+      properties:
+        samsung,temperature-adc-table: false
 
 properties:
   compatible:
@@ -61,7 +72,24 @@ properties:
 
   io-channel-names:
     items:
-      - const: temp
+      - enum: [temp, temp-raw]
+
+  samsung,temperature-adc-table:
+    description: |
+      External battery thermistor calibration for the temp-raw channel.
+      Pairs of strictly increasing raw ADC counts and temperatures in
+      tenths of a degree Celsius. The temp channel uses processed IIO
+      temperatures and does not require calibration here.
+    $ref: /schemas/types.yaml#/definitions/int32-matrix
+    minItems: 2
+    items:
+      items:
+        - description: Raw ADC count
+          minimum: 0
+          maximum: 65535
+        - description: Temperature in tenths of a degree Celsius
+          minimum: -2731
+          maximum: 2000
 
   wakeup-source:
     type: boolean

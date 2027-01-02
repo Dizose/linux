@@ -156,6 +156,7 @@ struct wcn36xx_vif {
 	struct list_head sta_list;
 
 	int bmps_fail_ct;
+	unsigned long bmps_retry_after;
 };
 
 /**
@@ -226,6 +227,7 @@ struct wcn36xx {
 	bool			tx_enable;
 	bool			is_pronto;
 	bool			is_pronto_v3;
+	bool			is_jfvelte;
 
 	/* extra byte for the NULL termination */
 	u8			crm_version[WCN36XX_HAL_VERSION_LENGTH + 1];
@@ -266,6 +268,7 @@ struct wcn36xx {
 	bool			sw_scan;
 	u8			sw_scan_opchannel;
 	bool			sw_scan_init;
+	bool			sw_scan_local;
 	u8			sw_scan_channel;
 	struct ieee80211_vif	*sw_scan_vif;
 	struct mutex		scan_lock;

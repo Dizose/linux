@@ -635,12 +635,56 @@ static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
 	return pclk_rate;
 }
 
+/*
+ * The native jfvelte panel mode remains RGB888. For the temporary DRM
+ * trials only, derive the wire format from the exact adjusted mode so
+ * validation, PLL requests and video packet setup always agree.
+ */
+static bool jf_vertical_mode(const struct drm_display_mode *m)
+{
+	int front = m->vsync_start - 1920;
+	int back = m->vtotal - m->vsync_end;
+
+	if (m->vsync_end != m->vsync_start + 2)
+		return false;
+	if (back == 4)
+		return front == 10 || front == 14 || front == 26 || front == 38;
+	return (front == 9 && back == 5) || (front == 8 && back == 6) ||
+	       (front == 6 && back == 8);
+}
+
+static enum mipi_dsi_pixel_format
+jf_wire_format(struct msm_dsi_host *h, const struct drm_display_mode *m)
+{
+	if (!m || h->format != MIPI_DSI_FMT_RGB888 || h->lanes != 4 ||
+	    h->dsc || h->cphy_mode || !(h->mode_flags & MIPI_DSI_MODE_VIDEO) ||
+	    m->hdisplay != 1080 || m->hsync_start != m->htotal - 60 ||
+	    m->hsync_end != m->htotal - 50 || m->vdisplay != 1920 ||
+	    !jf_vertical_mode(m))
+		return h->format;
+
+	/*
+	 * Keep the native 149 MHz mode out of this range. The 8960 PHY
+	 * uses an integer PLL and the host selects ESC from whole MHz.
+	 * Avoid the two clocks that could take ESC above 20 MHz.
+	 */
+	if (m->clock >= 156000 && m->clock <= 223000 &&
+	    !(m->clock % 1000) && m->clock != 161000 && m->clock != 201000 &&
+	    m->htotal >= 1270 && m->htotal <= 1920 &&
+	    m->clock * 1000 >= 59 * m->htotal * m->vtotal &&
+	    m->clock * 1000 <= 91 * m->htotal * m->vtotal &&
+	    of_machine_is_compatible("samsung,jfvelte"))
+		return MIPI_DSI_FMT_RGB565;
+
+	return h->format;
+}
+
 unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_dsi,
 				    const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	u8 lanes = msm_host->lanes;
-	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+	u32 bpp = mipi_dsi_pixel_format_to_bpp(jf_wire_format(msm_host, mode));
 	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
 	unsigned long pclk_bpp;
 
@@ -682,9 +726,13 @@ int dsi_calc_clk_rate_6g(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 
 int dsi_calc_clk_rate_v2(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
-	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+	u32 bpp = mipi_dsi_pixel_format_to_bpp(jf_wire_format(msm_host, msm_host->mode));
 	unsigned int esc_mhz, esc_div;
 	unsigned long byte_mhz;
+
+	if (msm_host->mode && msm_host->mode->clock > 149000 && bpp != 16 &&
+	    of_machine_is_compatible("samsung,jfvelte"))
+		return -EINVAL;
 
 	dsi_calc_pclk(msm_host, is_bonded_dsi);
 
@@ -806,9 +854,25 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings, struct msm_dsi_phy *phy)
 {
 	u32 flags = msm_host->mode_flags;
-	enum mipi_dsi_pixel_format mipi_fmt = msm_host->format;
+	enum mipi_dsi_pixel_format mipi_fmt = jf_wire_format(msm_host, msm_host->mode);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	u32 data = 0, lane_ctrl = 0;
+	const struct drm_display_mode *m = msm_host->mode;
+
+	/* Keep HS during HFP only for the two jfvelte timing trials.
+	 * Re-read the original flags on every enable, including rollback.
+	 */
+	if (m && m->clock == 149000 && m->hdisplay == 1080 &&
+	    m->vdisplay == 1920 && m->vsync_start == 1930 &&
+	    m->vsync_end == 1932 && m->vtotal == 1936 &&
+	    ((m->hsync_start == 1138 && m->hsync_end == 1148 &&
+	      m->htotal == 1184) ||
+	     (m->hsync_start == 1088 && m->hsync_end == 1092 &&
+	      m->htotal == 1100)) && of_machine_is_compatible("samsung,jfvelte")) {
+		flags &= ~MIPI_DSI_MODE_VIDEO_NO_HFP;
+		dev_info(&msm_host->pdev->dev,
+			 "jf-dsi: high-speed HFP, htotal=%d\n", m->htotal);
+	}
 
 	if (flags & MIPI_DSI_MODE_VIDEO) {
 		if (flags & MIPI_DSI_MODE_VIDEO_HSE)
@@ -830,6 +894,14 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		if (msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
 			data |= DSI_VID_CFG0_DATABUS_WIDEN;
 		dsi_write(msm_host, REG_DSI_VID_CFG0, data);
+		if (m && of_machine_is_compatible("samsung,jfvelte"))
+			dev_info(&msm_host->pdev->dev,
+				 "jf-wire: bpp=%d ht=%d cfg=%08x pclk=%lu byte=%lu src=%lu\n",
+				 mipi_dsi_pixel_format_to_bpp(mipi_fmt), m->htotal,
+				 dsi_read(msm_host, REG_DSI_VID_CFG0),
+				 clk_get_rate(msm_host->pixel_clk),
+				 clk_get_rate(msm_host->byte_clk),
+				 clk_get_rate(msm_host->src_clk));
 
 		/* Do not swap RGB colors */
 		data = DSI_VID_CFG1_RGB_SWAP(SWAP_RGB);
@@ -1100,7 +1172,7 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 
 		/* image data and 1 byte write_memory_start cmd */
 		if (!msm_host->dsc)
-			wc = hdisplay * mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8 + 1;
+			wc = hdisplay * mipi_dsi_pixel_format_to_bpp(jf_wire_format(msm_host, msm_host->mode)) / 8 + 1;
 		else
 			/*
 			 * When DSC is enabled, WC = slice_chunk_size * slice_per_pkt + 1.
@@ -1576,7 +1648,7 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 {
 	int len, ret;
 	int bllp_len = msm_host->mode->hdisplay *
-			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
+			mipi_dsi_pixel_format_to_bpp(jf_wire_format(msm_host, msm_host->mode)) / 8;
 
 	len = dsi_cmd_dma_add(msm_host, msg);
 	if (len < 0) {
@@ -2567,14 +2639,17 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto unlock_ret;
 	}
 
-	pm_runtime_get_sync(&msm_host->pdev->dev);
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret < 0)
+		goto fail_disable_reg;
+
 	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
 	if (!ret)
 		ret = cfg_hnd->ops->link_clk_enable(msm_host);
 	if (ret) {
 		pr_err("%s: failed to enable link clocks. ret=%d\n",
 		       __func__, ret);
-		goto fail_disable_reg;
+		goto fail_put_pm;
 	}
 
 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
@@ -2595,6 +2670,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 fail_disable_clk:
 	cfg_hnd->ops->link_clk_disable(msm_host);
+fail_put_pm:
 	pm_runtime_put(&msm_host->pdev->dev);
 fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,

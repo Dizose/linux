@@ -144,6 +144,8 @@ struct max17040_chip {
 	struct power_supply		*battery;
 	struct chip_data		data;
 	struct iio_channel		*channel_temp;
+	s32 *temp_table;
+	int temp_table_len;
 
 	/* battery capacity */
 	int soc;
@@ -383,6 +385,70 @@ static int max17040_set_property(struct power_supply *psy,
 	return ret;
 }
 
+/*
+ * Some Samsung boards have an external thermistor calibrated in raw ADC
+ * counts. The normal "temp" channel provides processed millicelsius. Keep
+ * these separate so a kernel without the lookup never reports a voltage
+ * as a temperature.
+ */
+static int max17040_parse_temp_table(struct max17040_chip *chip)
+{
+	const char *prop = "samsung,temperature-adc-table";
+	struct device *dev = &chip->client->dev;
+	s32 *table;
+	int len, i, ret;
+
+	if (!device_property_present(dev, prop))
+		return 0;
+
+	len = device_property_count_u32(dev, prop);
+	if (len < 4 || len % 2)
+		return -EINVAL;
+
+	table = devm_kcalloc(dev, len, sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return -ENOMEM;
+	ret = device_property_read_u32_array(dev, prop, (u32 *)table, len);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < len; i += 2) {
+		if (table[i] < 0 || table[i] > U16_MAX ||
+		    table[i + 1] < -2731 || table[i + 1] > 2000 ||
+		    (i && table[i] <= table[i - 2]))
+			return -EINVAL;
+	}
+
+	chip->temp_table = table;
+	chip->temp_table_len = len;
+	return 0;
+}
+
+static int max17040_read_raw_temp(struct max17040_chip *chip, int *temp)
+{
+	const s32 *t = chip->temp_table;
+	int adc, i, ret;
+
+	ret = iio_read_channel_raw(chip->channel_temp, &adc);
+	if (ret < 0)
+		return ret;
+	if (ret != IIO_VAL_INT)
+		return -EINVAL;
+
+	/* Reject an open/shorted probe instead of reporting a table endpoint. */
+	if (adc < t[0])
+		return -ENODATA;
+	for (i = 2; i < chip->temp_table_len; i += 2) {
+		if (adc <= t[i]) {
+			*temp = t[i - 1] + DIV_ROUND_CLOSEST(
+				(adc - t[i - 2]) * (t[i + 1] - t[i - 1]),
+				t[i] - t[i - 2]);
+			return 0;
+		}
+	}
+	return -ENODATA;
+}
+
 static int max17040_get_property(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    union power_supply_propval *val)
@@ -414,6 +480,9 @@ static int max17040_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TEMP:
 		if (!chip->channel_temp)
 			return -ENODATA;
+
+		if (chip->temp_table)
+			return max17040_read_raw_temp(chip, &val->intval);
 
 		ret = iio_read_channel_processed(chip->channel_temp, &val->intval);
 		if (ret)
@@ -490,7 +559,12 @@ static int max17040_probe(struct i2c_client *client)
 	psy_cfg.fwnode = dev_fwnode(&client->dev);
 
 	/* Switch to devm_iio_channel_get_optional when available  */
-	chip->channel_temp = devm_iio_channel_get(&client->dev, "temp");
+	ret = max17040_parse_temp_table(chip);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "invalid battery ADC table\n");
+
+	chip->channel_temp = devm_iio_channel_get(&client->dev,
+						 chip->temp_table ? "temp-raw" : "temp");
 	if (IS_ERR(chip->channel_temp)) {
 		ret = PTR_ERR(chip->channel_temp);
 		if (ret != -ENODEV)

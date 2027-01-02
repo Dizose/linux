@@ -151,7 +151,15 @@ struct slim_tx_completion {
 	int err;
 };
 
+struct jf_sat {
+	u8 la[3][6], known[3], port[32];
+	u8 defined, active, pending, refresh;
+	bool ready, dirty;
+};
+
 struct qcom_slim_ctrl {
+	bool jf;
+	struct jf_sat sat;
 	struct slim_controller  ctrl;
 	struct slim_framer	framer;
 	struct device		*dev;
@@ -189,7 +197,7 @@ static void qcom_slim_queue_tx(struct qcom_slim_ctrl *ctrl, void *buf,
 	mb();
 }
 
-static void *slim_alloc_rxbuf(struct qcom_slim_ctrl *ctrl)
+static bool slim_queue_rxbuf(struct qcom_slim_ctrl *ctrl, const u32 *pkt)
 {
 	unsigned long flags;
 	int idx;
@@ -197,14 +205,15 @@ static void *slim_alloc_rxbuf(struct qcom_slim_ctrl *ctrl)
 	spin_lock_irqsave(&ctrl->rx.lock, flags);
 	if ((ctrl->rx.tail + 1) % ctrl->rx.n == ctrl->rx.head) {
 		spin_unlock_irqrestore(&ctrl->rx.lock, flags);
-		dev_err(ctrl->dev, "RX QUEUE full!");
-		return NULL;
+		dev_err_ratelimited(ctrl->dev, "RX QUEUE full!");
+		return false;
 	}
 	idx = ctrl->rx.tail;
+	memcpy(ctrl->rx.base + idx * ctrl->rx.sl_sz, pkt, ctrl->rx.sl_sz);
 	ctrl->rx.tail = (ctrl->rx.tail + 1) % ctrl->rx.n;
 	spin_unlock_irqrestore(&ctrl->rx.lock, flags);
 
-	return ctrl->rx.base + (idx * ctrl->rx.sl_sz);
+	return true;
 }
 
 static void slim_ack_txn(struct qcom_slim_ctrl *ctrl, int err)
@@ -563,48 +572,33 @@ static irqreturn_t qcom_slim_handle_tx_irq(struct qcom_slim_ctrl *ctrl,
 static irqreturn_t qcom_slim_handle_rx_irq(struct qcom_slim_ctrl *ctrl,
 					   u32 stat)
 {
-	u32 *rx_buf, pkt[10];
+	u32 pkt[SLIM_MSGQ_BUF_LEN / sizeof(u32)] = {};
 	bool q_rx = false;
 	u8 mc, mt, len;
 
 	pkt[0] = readl_relaxed(ctrl->base + MGR_RX_MSG);
 	mt = SLIM_HEADER_GET_MT(pkt[0]);
 	len = SLIM_HEADER_GET_RL(pkt[0]);
-	mc = SLIM_HEADER_GET_MC(pkt[0]>>8);
+	mc = SLIM_HEADER_GET_MC(pkt[0] >> 8);
+	if (len > 4)
+		__ioread32_copy(pkt + 1, ctrl->base + MGR_RX_MSG + 4,
+				DIV_ROUND_UP(len, 4) - 1);
 
-	/*
-	 * this message cannot be handled by ISR, so
-	 * let work-queue handle it
+	/* USER opcodes overlap CORE reports and replies. Publish complete
+	 * packets to the ordered worker, never transmit in IRQ context.
 	 */
-	if (mt == SLIM_MSG_MT_CORE && mc == SLIM_MSG_MC_REPORT_PRESENT) {
-		rx_buf = (u32 *)slim_alloc_rxbuf(ctrl);
-		if (!rx_buf)
-			goto rx_ret_irq;
-		rx_buf[0] = pkt[0];
-
-	} else
-		rx_buf = pkt;
-
-	__ioread32_copy(rx_buf + 1, ctrl->base + MGR_RX_MSG + 4,
-			DIV_ROUND_UP(len, 4));
-
-	switch (mc) {
-
-	case SLIM_MSG_MC_REPORT_PRESENT:
-		q_rx = true;
-		break;
-	case SLIM_MSG_MC_REPLY_INFORMATION:
-	case SLIM_MSG_MC_REPLY_VALUE:
-		slim_msg_response(&ctrl->ctrl, (u8 *)(rx_buf + 1),
-				  (u8)(*rx_buf >> 24), (len - 4));
-		break;
-	case SLIM_MSG_MC_REPORT_INFORMATION:
-		/* Notifications do not complete a value-element transaction. */
-		break;
-	default:
-		break;
+	if (mt == SLIM_MSG_MT_CORE) {
+		if (mc == SLIM_MSG_MC_REPORT_PRESENT && len >= 8)
+			q_rx = slim_queue_rxbuf(ctrl, pkt);
+		else if ((mc == SLIM_MSG_MC_REPLY_INFORMATION ||
+			  mc == SLIM_MSG_MC_REPLY_VALUE) && len >= 4)
+			slim_msg_response(&ctrl->ctrl, (u8 *)(pkt + 1),
+					  (u8)(pkt[0] >> 24), len - 4);
+	} else if (ctrl->jf && len >= 3 &&
+		   (mt == SLIM_MSG_MT_DEST_REFERRED_USER ||
+		    mt == SLIM_MSG_MT_SRC_REFERRED_USER)) {
+		q_rx = slim_queue_rxbuf(ctrl, pkt);
 	}
-rx_ret_irq:
 	writel(MGR_INT_RX_MSG_RCVD, ctrl->base +
 		       MGR_INT_CLR);
 	if (q_rx)
@@ -643,8 +637,9 @@ static irqreturn_t qcom_slim_interrupt(int irq, void *d)
 	 * level-triggered spurious interrupts and eventually get the IRQ
 	 * disabled by the core.
 	 */
-	if (stat & ~(MGR_INT_TX_MSG_SENT | MGR_INT_TX_NACKED_2 |
-		     MGR_INT_RX_MSG_RCVD | MGR_INT_RECFG_DONE)) {
+	stat &= ~(MGR_INT_TX_MSG_SENT | MGR_INT_TX_NACKED_2 |
+		  MGR_INT_RX_MSG_RCVD | MGR_INT_RECFG_DONE);
+	if (stat) {
 		writel_relaxed(stat, ctrl->base + MGR_INT_CLR);
 		/* Complete MMIO updates before subsequent state transitions. */
 		mb();
@@ -839,6 +834,8 @@ static int qcom_slim_xfer_msg(struct slim_controller *sctrl,
 
 }
 
+#include "qcom-jf-sat.h"
+
 static int qcom_xfer_msg(struct slim_controller *sctrl,
 			 struct slim_msg_txn *txn)
 {
@@ -866,6 +863,14 @@ static int qcom_xfer_msg(struct slim_controller *sctrl,
 		if (txn->msg->num_bytes != 2)
 			return -EINVAL;
 
+		/* Admission of a local DMA stream reusing a modem channel. */
+		if (ctrl->jf && jf_bit(txn->msg->wbuf[1])) {
+			guard(mutex)(&ctrl->msg_lock);
+			err = jf_detach(ctrl);
+			if (err)
+				return err;
+		}
+
 		/* A source port sends memory to the bus, a sink receives. */
 		err = qcom_slim_connect_port(ctrl, pn,
 					     txn->mc == SLIM_MSG_MC_CONNECT_SINK ?
@@ -877,10 +882,24 @@ static int qcom_xfer_msg(struct slim_controller *sctrl,
 		return 0;
 	}
 
-	mutex_lock(&ctrl->msg_lock);
-	ret = qcom_slim_xfer_msg(sctrl, txn);
-	mutex_unlock(&ctrl->msg_lock);
-	return ret;
+	guard(mutex)(&ctrl->msg_lock);
+	if (ctrl->jf && txn->mt == SLIM_MSG_MT_CORE &&
+	    txn->msg && txn->msg->wbuf) {
+		const u8 *p = txn->msg->wbuf;
+
+		if (txn->mc == SLIM_MSG_MC_NEXT_REMOVE_CHANNEL &&
+		    txn->msg->num_bytes && p[0] == 143) {
+			/* Never block removal of the AP group on a lost PGD. */
+			if (jf_detach(ctrl))
+				dev_warn(ctrl->dev, "jf-sat PGD teardown incomplete\n");
+		} else if (txn->mc == SLIM_MSG_MC_CONNECT_SINK &&
+			   txn->msg->num_bytes == 2 && p[1] == 143) {
+			ret = jf_detach(ctrl);
+			if (ret)
+				return ret;
+		}
+	}
+	return qcom_slim_xfer_msg(sctrl, txn);
 }
 
 static int qcom_set_laddr(struct slim_controller *sctrl,
@@ -958,7 +977,7 @@ static void qcom_slim_rxwq(struct work_struct *work)
 		if (mt == SLIM_MSG_MT_CORE &&
 			mc == SLIM_MSG_MC_REPORT_PRESENT) {
 			struct slim_eaddr ea;
-			u8 laddr;
+			u8 laddr = SLIM_LA_MANAGER;
 
 			ea.manf_id = be16_to_cpup((__be16 *)&buf[2]);
 			ea.prod_code = be16_to_cpup((__be16 *)&buf[4]);
@@ -970,7 +989,18 @@ static void qcom_slim_rxwq(struct work_struct *work)
 			if (ret < 0)
 				dev_err(ctrl->dev, "assign laddr failed:%d\n",
 					ret);
-
+			else if (ctrl->jf &&
+				 pm_runtime_resume_and_get(ctrl->dev) >= 0) {
+				jf_present(ctrl, &ea, laddr);
+				pm_runtime_mark_last_busy(ctrl->dev);
+				pm_runtime_put_autosuspend(ctrl->dev);
+			}
+		} else if (ctrl->jf && mt != SLIM_MSG_MT_CORE) {
+			if (pm_runtime_resume_and_get(ctrl->dev) < 0)
+				continue;
+			jf_message(ctrl, buf, SLIM_HEADER_GET_RL(buf[0]), mc);
+			pm_runtime_mark_last_busy(ctrl->dev);
+			pm_runtime_put_autosuspend(ctrl->dev);
 		} else
 			dev_err(ctrl->dev, "unexpected message:mc:%x, mt:%x\n",
 				mc, mt);
@@ -1052,9 +1082,10 @@ static int qcom_slim_probe(struct platform_device *pdev)
 	sctrl->wakeup =  qcom_clk_pause_wakeup;
 	sctrl->mgr_data_ports = of_device_is_compatible(pdev->dev.of_node,
 						      "qcom,apq8064-slim");
+	ctrl->jf = sctrl->mgr_data_ports && of_machine_is_compatible("samsung,jfvelte");
 	ctrl->tx.n = QCOM_TX_MSGS;
 	ctrl->tx.sl_sz = SLIM_MSGQ_BUF_LEN;
-	ctrl->rx.n = QCOM_RX_MSGS;
+	ctrl->rx.n = ctrl->jf ? 32 : QCOM_RX_MSGS;
 	ctrl->rx.sl_sz = SLIM_MSGQ_BUF_LEN;
 	ctrl->wr_comp = devm_kcalloc(&pdev->dev, QCOM_TX_MSGS,
 				    sizeof(*ctrl->wr_comp), GFP_KERNEL);

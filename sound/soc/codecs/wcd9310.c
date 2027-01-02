@@ -171,6 +171,20 @@
 #define TABLA_A_CDC_CONN_TX_B1_CTL	0x393
 #define TABLA_A_CDC_CONN_TX_SB_B7_CTL	0x3a9
 
+/* GT-I9515 secondary microphone and modem link (Tabla 2.x). */
+#define TABLA_A_LDO_H_MODE_1		0x110
+#define TABLA_A_MICB_CFILT_3_CTL	0x134
+#define TABLA_A_MICB_CFILT_3_VAL	0x135
+#define TABLA_A_MICB_3_CTL		0x137
+#define TABLA_A_CDC_TX3_VOL_CTL_GAIN	0x231
+#define TABLA_A_CDC_TX3_VOL_CTL_CFG	0x232
+#define TABLA_A_CDC_TX3_MUX_CTL		0x233
+#define TABLA_A_CDC_TX3_CLK_FS_CTL	0x234
+#define TABLA_A_CDC_TX3_DMIC_CTL	0x235
+#define TABLA_A_CDC_CONN_TX_SB_B8_CTL	0x3aa
+#define TABLA_TX8_PORT			7
+#define TABLA_RX6_INDEX			5
+
 #define TABLA_MCLK_RATE			12288000
 
 static int tabla_slim_status(struct slim_device *sdev,
@@ -859,12 +873,12 @@ static const struct snd_soc_dapm_route tabla_dapm_routes[] = {
 
 	/*
 	 * Earpiece: the selected mono SLIMbus playback port into the RX1
-	 * chain, mirroring downstream RX1 MIX1 -> RX1 MIX2 -> DAC1 -> EAR PA.
+	 * chain, mirroring downstream RX1 MIX1 -> RX1 MIX2 -> RX1 CHAIN -> DAC1.
 	 */
 	{ "RX1 MIX1 INP1 Mux", "RX1", "SLIM RX" },
 	{ "RX1 MIX1", NULL, "RX1 MIX1 INP1 Mux" },
 	{ "RX1 MIX2", NULL, "RX1 MIX1" },
-	{ "EAR DAC", NULL, "RX1 MIX2" },
+	{ "EAR DAC", NULL, "RX1 CHAIN" },
 	{ "EAR", NULL, "EAR DAC" },
 
 	/*
@@ -934,12 +948,208 @@ static const struct snd_soc_dapm_route tabla_dapm_routes[] = {
 	{ "SLIM TX7", NULL, "SLIM TX7 MUX" },
 };
 
+/*
+ * The jfvelte voice handset has a separate downlink (RX6 -> EAR), and
+ * its uplink uses both the existing main AMIC3 and the AMIC4 sub-mic.
+ * Keep the voice controls off the original media-only cards.
+ */
+static const char * const voice_rx_text[] = { "ZERO", "RX6" };
+static const unsigned int voice_rx_values[] = { 0, 10 };
+static const char * const dec3_mux_text[] = { "ZERO", "ADC4" };
+static const unsigned int dec3_mux_values[] = { 0, 2 };
+static const char * const slim_tx8_mux_text[] = { "ZERO", "DEC3" };
+static const unsigned int slim_tx8_mux_values[] = { 0, 10 };
+
+static SOC_VALUE_ENUM_SINGLE_DECL(voice_rx_enum, TABLA_A_CDC_CONN_RX1_B1_CTL,
+				  4, 0xf, voice_rx_text, voice_rx_values);
+static SOC_VALUE_ENUM_SINGLE_DECL(dec3_mux_enum, TABLA_A_CDC_CONN_TX_B1_CTL,
+				  4, 0x3, dec3_mux_text, dec3_mux_values);
+static SOC_VALUE_ENUM_SINGLE_DECL(slim_tx8_mux_enum,
+				  TABLA_A_CDC_CONN_TX_SB_B8_CTL, 0, 0x1f,
+				  slim_tx8_mux_text, slim_tx8_mux_values);
+
+static const struct snd_kcontrol_new voice_rx_mux =
+	SOC_DAPM_ENUM("RX1 MIX1 INP2 Mux", voice_rx_enum);
+static const struct snd_kcontrol_new dec3_mux =
+	SOC_DAPM_ENUM("DEC3 MUX", dec3_mux_enum);
+static const struct snd_kcontrol_new slim_tx8_mux =
+	SOC_DAPM_ENUM("SLIM TX8 MUX", slim_tx8_mux_enum);
+static const struct snd_kcontrol_new voice_rx_gate =
+	SOC_DAPM_SINGLE_VIRT("Voice Stub", 1);
+static const struct snd_kcontrol_new voice_tx_gate =
+	SOC_DAPM_SINGLE_VIRT("STUB_TX_HL", 1);
+static const struct snd_kcontrol_new tabla_voice_controls[] = {
+	SOC_SINGLE("ADC4 Volume", TABLA_A_TX_3_4_EN, 1, 3, 0),
+	SOC_SINGLE_S8_TLV("DEC3 Volume", TABLA_A_CDC_TX3_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+};
+
+static int tabla_voice_bias_off(struct regmap *map)
+{
+	int ret, err;
+
+	ret = regmap_update_bits(map, TABLA_A_MICB_3_CTL, BIT(7), 0);
+	err = regmap_update_bits(map, TABLA_A_MICB_CFILT_3_CTL, BIT(7), 0);
+	ret = ret ?: err;
+	err = regmap_update_bits(map, TABLA_A_LDO_H_MODE_1, BIT(7), 0);
+	return ret ?: err;
+}
+
+static int tabla_voice_bias(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *c = snd_soc_dapm_to_component(w->dapm);
+	struct tabla *tabla = dev_get_drvdata(c->dev);
+	struct regmap *map = tabla->regmap;
+	int ret;
+
+	if (event == SND_SOC_DAPM_POST_PMD)
+		return tabla_voice_bias_off(map);
+
+	/*
+	 * board-jfve_eur.c: LDOH 2.85 V, MICBIAS3 external, CFILT3
+	 * 1800 mV. Downstream tabla_find_k_value: ceil(1800*44/2700)-4.
+	 */
+	ret = regmap_update_bits(map, TABLA_A_MICB_CFILT_3_VAL, 0xfc, 26 << 2);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(map, TABLA_A_LDO_H_MODE_1, 0x8c, 0x8c);
+	if (ret)
+		goto off;
+	usleep_range(1000, 1100);
+	ret = regmap_update_bits(map, TABLA_A_MICB_3_CTL, 0x7f, 0x4b);
+	if (ret)
+		goto off;
+	ret = regmap_update_bits(map, TABLA_A_MICB_CFILT_3_CTL, BIT(7), BIT(7));
+	if (ret)
+		goto off;
+	ret = regmap_update_bits(map, TABLA_A_MICB_3_CTL, BIT(7), BIT(7));
+	if (ret)
+		goto off;
+	usleep_range(20000, 21000);
+	return 0;
+off:
+	tabla_voice_bias_off(map);
+	return ret;
+}
+
+static int tabla_voice_adc4(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *c = snd_soc_dapm_to_component(w->dapm);
+	struct tabla *tabla = dev_get_drvdata(c->dev);
+
+	return regmap_update_bits(tabla->regmap, TABLA_A_TX_3_4_TEST_CTL,
+				  BIT(6), event == SND_SOC_DAPM_PRE_PMU ? BIT(6) : 0);
+}
+
+static int tabla_voice_dec3(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *c = snd_soc_dapm_to_component(w->dapm);
+	struct tabla *tabla = dev_get_drvdata(c->dev);
+	struct regmap *map = tabla->regmap;
+	unsigned int gain;
+	int ret;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		ret = regmap_update_bits(map, TABLA_A_CDC_TX3_VOL_CTL_CFG, 1, 1);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(map, TABLA_A_CDC_CLK_TX_RESET_B1_CTL,
+					 BIT(2), BIT(2));
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(map, TABLA_A_CDC_CLK_TX_RESET_B1_CTL,
+					 BIT(2), 0);
+		if (ret)
+			return ret;
+		return regmap_update_bits(map, TABLA_A_CDC_TX3_MUX_CTL, BIT(3), 0);
+	case SND_SOC_DAPM_POST_PMU:
+		msleep(100);
+		ret = regmap_read(map, TABLA_A_CDC_TX3_VOL_CTL_GAIN, &gain);
+		if (ret)
+			return ret;
+		ret = regmap_write(map, TABLA_A_CDC_TX3_VOL_CTL_GAIN, gain);
+		if (ret)
+			return ret;
+		return regmap_update_bits(map, TABLA_A_CDC_TX3_VOL_CTL_CFG, 1, 0);
+	case SND_SOC_DAPM_PRE_PMD:
+		return regmap_update_bits(map, TABLA_A_CDC_TX3_VOL_CTL_CFG, 1, 1);
+	case SND_SOC_DAPM_POST_PMD:
+		return regmap_update_bits(map, TABLA_A_CDC_TX3_MUX_CTL,
+					  BIT(3), BIT(3));
+	}
+	return 0;
+}
+
+static const struct snd_soc_dapm_widget tabla_voice_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("SLIM RX6", "Voice Downlink", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_MIXER("STUB_RX Mixer", SND_SOC_NOPM, 0, 0, &voice_rx_gate, 1),
+	SND_SOC_DAPM_MUX("RX1 MIX1 INP2 Mux", SND_SOC_NOPM, 0, 0, &voice_rx_mux),
+	SND_SOC_DAPM_MIC("Sub Mic", NULL),
+	SND_SOC_DAPM_INPUT("AMIC4"),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS3 External", 1, SND_SOC_NOPM, 0, 0,
+			      tabla_voice_bias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_ADC_E("ADC4", NULL, TABLA_A_TX_3_4_EN, 3, 0,
+			   tabla_voice_adc4,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_MUX_E("DEC3 MUX", TABLA_A_CDC_CLK_TX_CLK_EN_B1_CTL, 2, 0,
+			   &dec3_mux, tabla_voice_dec3,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX("SLIM TX8 MUX", SND_SOC_NOPM, 0, 0, &slim_tx8_mux),
+	SND_SOC_DAPM_MIXER("Voice TX Pair", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_MIXER("Voice Stub Tx Mixer", SND_SOC_NOPM, 0, 0, &voice_tx_gate, 1),
+	SND_SOC_DAPM_AIF_OUT("SLIM TX7/8", "Voice Uplink", 0, SND_SOC_NOPM, 0, 0),
+};
+
+static const struct snd_soc_dapm_route tabla_voice_routes[] = {
+	{ "STUB_RX Mixer", "Voice Stub", "SLIM RX6" },
+	{ "RX1 MIX1 INP2 Mux", "RX6", "STUB_RX Mixer" },
+	{ "RX1 MIX1", NULL, "RX1 MIX1 INP2 Mux" },
+	{ "Sub Mic", NULL, "MIC BIAS3 External" },
+	{ "AMIC4", NULL, "Sub Mic" },
+	{ "ADC4", NULL, "AMIC4" },
+	{ "ADC4", NULL, "ADC CLK" },
+	{ "ADC4", NULL, "CDC CLK" },
+	{ "DEC3 MUX", "ADC4", "ADC4" },
+	{ "DEC3 MUX", NULL, "CDC CONN" },
+	{ "DEC3 MUX", NULL, "CDC CLK" },
+	{ "SLIM TX8 MUX", "DEC3", "DEC3 MUX" },
+	{ "Voice TX Pair", NULL, "SLIM TX7 MUX" },
+	{ "Voice TX Pair", NULL, "SLIM TX8 MUX" },
+	{ "Voice Stub Tx Mixer", "STUB_TX_HL", "Voice TX Pair" },
+	{ "SLIM TX7/8", NULL, "Voice Stub Tx Mixer" },
+};
+
+static int tabla_voice_init(struct snd_soc_component *component)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	int ret;
+
+	ret = snd_soc_add_component_controls(component, tabla_voice_controls,
+					     ARRAY_SIZE(tabla_voice_controls));
+	if (ret)
+		return ret;
+	ret = snd_soc_dapm_new_controls(dapm, tabla_voice_widgets,
+					ARRAY_SIZE(tabla_voice_widgets));
+	if (ret)
+		return ret;
+	return snd_soc_dapm_add_routes(dapm, tabla_voice_routes,
+				       ARRAY_SIZE(tabla_voice_routes));
+}
+
 static int tabla_component_probe(struct snd_soc_component *component)
 {
 	struct tabla *tabla = dev_get_drvdata(component->dev);
 
 	/* Codec registers belong to the PGD, not the interface device. */
 	snd_soc_component_init_regmap(component, tabla->regmap);
+	if (of_machine_is_compatible("samsung,jfvelte"))
+		return tabla_voice_init(component);
 
 	return 0;
 }
@@ -1157,6 +1367,152 @@ static const struct snd_soc_dai_ops tabla_dai_ops = {
 	.set_channel_map = tabla_dai_set_channel_map,
 };
 
+static int tabla_voice_hw_params(struct snd_pcm_substream *substream,
+				 struct snd_pcm_hw_params *params,
+				 struct snd_soc_dai *dai)
+{
+	struct tabla *tabla = dev_get_drvdata(dai->dev);
+	struct regmap *map = tabla->regmap;
+	bool tx = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
+	int ret;
+
+	if (params_rate(params) != 48000 || params_channels(params) != (tx ? 2 : 1) ||
+	    params_format(params) != SNDRV_PCM_FORMAT_S16_LE)
+		return -EINVAL;
+	if (!tx)
+		return regmap_update_bits(map, TABLA_A_CDC_RX1_B5_CTL, 0xe0, 0x60);
+
+	ret = regmap_update_bits(map, TABLA_A_CDC_TX4_CLK_FS_CTL, 7, 3);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(map, TABLA_A_CDC_TX3_CLK_FS_CTL, 7, 3);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(map, TABLA_A_CDC_TX3_DMIC_CTL, 1, 1);
+	if (ret)
+		return ret;
+	/* Preserve the selected source. Only set the 16-bit sample size. */
+	return regmap_update_bits(map, TABLA_A_CDC_CONN_TX_SB_B8_CTL, 0x60, 0x40);
+}
+
+static int tabla_voice_port_off(struct tabla *tabla, bool tx)
+{
+	struct regmap *map = tabla->ifc_regmap;
+	int ret, err;
+
+	if (!tx)
+		return regmap_write(map, TABLA_IFC_PORT_CFG_BASE + TABLA_RX6_INDEX, 0);
+	ret = regmap_write(map, TABLA_IFC_TX_PORT_CFG(TABLA_TX8_PORT), 0);
+	err = regmap_write(map, TABLA_IFC_TX_PORT_CFG(TABLA_TX7_PORT), 0);
+	return ret ?: err;
+}
+
+static int tabla_voice_port_on(struct tabla *tabla, bool tx)
+{
+	struct regmap *map = tabla->ifc_regmap;
+	unsigned int i;
+	int ret;
+
+	if (!tx) {
+		ret = regmap_write(map, TABLA_IFC_RX_MCH_BASE + 4 * TABLA_RX6_INDEX,
+				   BIT(TABLA_RX6_INDEX));
+		if (ret)
+			return ret;
+		return regmap_write(map, TABLA_IFC_PORT_CFG_BASE + TABLA_RX6_INDEX,
+				    TABLA_IFC_PORT_WM_ENABLE);
+	}
+
+	/* Both sources are in the same multi-channel group. */
+	for (i = TABLA_TX7_PORT; i <= TABLA_TX8_PORT; i++) {
+		ret = regmap_write(map, TABLA_IFC_TX_MCH(i),
+				   BIT(TABLA_TX7_PORT) | BIT(TABLA_TX8_PORT));
+		if (ret)
+			return ret;
+		ret = regmap_write(map, TABLA_IFC_TX_MCH(i) + 1, 0);
+		if (ret)
+			return ret;
+		ret = regmap_write(map, TABLA_IFC_TX_PORT_CFG(i),
+				   TABLA_IFC_PORT_WM_ENABLE);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* DAPM event failures can be logged without aborting prepare. Check the
+ * actual route, including both ADCs, before enabling a modem port.
+ */
+static int tabla_voice_check_route(struct snd_soc_dai *dai, bool tx)
+{
+	struct slim_device *sdev = to_slim_device(dai->dev);
+	static const struct route_check {
+		u16 reg;
+		u8 mask;
+		u8 expected;
+	} rx_path[] = {
+		{ TABLA_A_CDC_CONN_RX1_B1_CTL, 0xf0, 0xa0 },
+		{ TABLA_A_CDC_RX1_B6_CTL, 0x20, 0x20 },
+		{ TABLA_A_RX_EAR_EN, 0x70, 0x70 },
+	}, tx_path[] = {
+		{ TABLA_A_TX_3_4_EN, 0x88, 0x88 },
+		{ TABLA_A_CDC_CLK_TX_CLK_EN_B1_CTL, 0x0c, 0x0c },
+		{ TABLA_A_CDC_CONN_TX_B1_CTL, 0xf0, 0xa0 },
+		{ TABLA_A_CDC_CONN_TX_SB_B7_CTL, 0x7f, 0x4b },
+		{ TABLA_A_CDC_CONN_TX_SB_B8_CTL, 0x7f, 0x4a },
+		{ TABLA_A_MICB_3_CTL, 0xf0, 0xc0 },
+		{ TABLA_A_MICB_CFILT_3_CTL, 0x80, 0x80 },
+		{ TABLA_A_CDC_TX4_VOL_CTL_CFG, 1, 0 },
+		{ TABLA_A_CDC_TX3_VOL_CTL_CFG, 1, 0 },
+	};
+	const struct route_check *r = tx ? tx_path : rx_path;
+	unsigned int n = tx ? ARRAY_SIZE(tx_path) : ARRAY_SIZE(rx_path);
+	unsigned int i, val;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		ret = tabla_reg_read(sdev, r[i].reg, &val);
+		if (ret)
+			return ret;
+		if ((val & r[i].mask) != r[i].expected) {
+			dev_warn_ratelimited(dai->dev,
+					     "Voice %s route inactive at reg %#x\n",
+					     tx ? "TX" : "RX", r[i].reg);
+			return -ENOLINK;
+		}
+	}
+	return 0;
+}
+
+static int tabla_voice_trigger(struct snd_pcm_substream *substream, int cmd,
+			       struct snd_soc_dai *dai)
+{
+	struct tabla *tabla = dev_get_drvdata(dai->dev);
+	bool tx = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
+	int ret;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+		ret = tabla_voice_check_route(dai, tx);
+		if (ret)
+			return ret;
+		ret = tabla_voice_port_on(tabla, tx);
+		if (ret)
+			tabla_voice_port_off(tabla, tx);
+		return ret;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		return tabla_voice_port_off(tabla, tx);
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct snd_soc_dai_ops tabla_voice_ops = {
+	.hw_params = tabla_voice_hw_params,
+	.trigger = tabla_voice_trigger,
+};
+
 static struct snd_soc_dai_driver tabla_dais[] = {
 	{
 		.name = "tabla_rx1",
@@ -1179,6 +1535,24 @@ static struct snd_soc_dai_driver tabla_dais[] = {
 			.channels_max = 1,
 		},
 		.ops = &tabla_tx_dai_ops,
+	},
+	{
+		.name = "tabla_voice",
+		.playback = {
+			.stream_name = "Voice Downlink",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+		},
+		.capture = {
+			.stream_name = "Voice Uplink",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 2,
+			.channels_max = 2,
+		},
+		.ops = &tabla_voice_ops,
 	},
 };
 

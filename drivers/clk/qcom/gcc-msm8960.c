@@ -2367,6 +2367,38 @@ static struct clk_branch usb_hsic_hsic_clk = {
 	},
 };
 
+/* APQ8064 gates the HSIC source between PLL14 and the PHY branch. */
+static struct clk_branch apq8064_hsic_src = {
+	.halt_check = BRANCH_HALT_SKIP,
+	.clkr = {
+		.enable_reg = 0x2b40,
+		.enable_mask = BIT(0),
+		.hw.init = &(struct clk_init_data){
+			.name = "usb_hsic_hsic_src",
+			.parent_hws = (const struct clk_hw*[]){ &pll14_vote.hw },
+			.num_parents = 1,
+			.ops = &clk_branch_ops,
+		},
+	},
+};
+
+static struct clk_branch apq8064_hsic_clk = {
+	.halt_reg = 0x2fcc,
+	.halt_bit = 19,
+	.clkr = {
+		.enable_reg = 0x2b44,
+		.enable_mask = BIT(0),
+		.hw.init = &(struct clk_init_data){
+			.parent_hws = (const struct clk_hw*[]){
+				&apq8064_hsic_src.clkr.hw
+			},
+			.num_parents = 1,
+			.name = "usb_hsic_hsic_clk",
+			.ops = &clk_branch_ops,
+		},
+	},
+};
+
 static struct clk_branch usb_hsic_hsio_cal_clk = {
 	.halt_reg = 0x2fcc,
 	.halt_bit = 23,
@@ -3531,7 +3563,8 @@ static struct clk_regmap *gcc_apq8064_clks[] = {
 	[USB_HSIC_XCVR_FS_SRC] = &usb_hsic_xcvr_fs_src.clkr,
 	[USB_HSIC_XCVR_FS_CLK] = &usb_hsic_xcvr_fs_clk.clkr,
 	[USB_HSIC_SYSTEM_CLK] = &usb_hsic_system_clk.clkr,
-	[USB_HSIC_HSIC_CLK] = &usb_hsic_hsic_clk.clkr,
+	[USB_HSIC_HSIC_CLK_SRC] = &apq8064_hsic_src.clkr,
+	[USB_HSIC_HSIC_CLK] = &apq8064_hsic_clk.clkr,
 	[USB_HSIC_HSIO_CAL_CLK] = &usb_hsic_hsio_cal_clk.clkr,
 	[USB_FS1_XCVR_FS_SRC] = &usb_fs1_xcvr_fs_src.clkr,
 	[USB_FS1_XCVR_FS_CLK] = &usb_fs1_xcvr_fs_clk.clkr,
@@ -3715,6 +3748,37 @@ static const struct of_device_id gcc_msm8960_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gcc_msm8960_match_table);
 
+/* The jfvelte boot loader leaves the 480 MHz HSIC PLL unconfigured. */
+static int jfvelte_init_pll14(struct regmap *map)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(map, pll14.status_reg, &status);
+	if (ret || (status & BIT(pll14.status_bit)))
+		return ret;
+
+	/* 27 MHz * (17 + 7/9). Preserve the full SR tuning word from
+	 * the board clock setup: struct pll_config.l is only 16 bits.
+	 */
+	ret = regmap_write(map, pll14.l_reg, (0x620 << 7) | 17);
+	if (ret)
+		return ret;
+	ret = regmap_write(map, pll14.m_reg, 7);
+	if (ret)
+		return ret;
+	ret = regmap_write(map, pll14.n_reg, 9);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(map, pll14.config_reg,
+				 GENMASK(17, 16) | GENMASK(23, 19),
+				 BIT(22) | BIT(23));
+	if (ret)
+		return ret;
+	qcom_pll_set_fsm_mode(map, pll14.mode_reg, 1, 8);
+	return 0;
+}
+
 static int gcc_msm8960_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3730,7 +3794,24 @@ static int gcc_msm8960_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = qcom_cc_probe(pdev, desc);
+	if (desc == &gcc_apq8064_desc) {
+		/* HSIC XCVR status is in CFPB STATEA on APQ8064. */
+		usb_hsic_xcvr_fs_clk.halt_reg = 0x2fcc;
+		usb_hsic_xcvr_fs_clk.halt_bit = 26;
+	}
+
+	if (desc == &gcc_apq8064_desc && of_machine_is_compatible("samsung,jfvelte")) {
+		struct regmap *map = qcom_cc_map(pdev, desc);
+
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		ret = jfvelte_init_pll14(map);
+		if (ret)
+			dev_warn(dev, "HSIC PLL14 setup failed: %d\n", ret);
+		ret = qcom_cc_really_probe(dev, desc, map);
+	} else {
+		ret = qcom_cc_probe(pdev, desc);
+	}
 	if (ret)
 		return ret;
 

@@ -121,6 +121,9 @@ struct slim_val_inf {
 /* A SLIMBus Device may have frmo 0 to 31 Ports (inclusive) */
 #define SLIM_DEVICE_MAX_PORTS		32
 
+/* Both endpoints are peripherals. Never allocate an AP DMA port. */
+#define SLIM_MGR_PORT_NONE	(~0U)
+
 /**
  * struct slim_stream_config - SLIMbus stream configuration
  *	Configuring a stream is done at hw_params or prepare call
@@ -136,7 +139,7 @@ struct slim_val_inf {
  * @direction: direction of the stream, SNDRV_PCM_STREAM_PLAYBACK
  *	or SNDRV_PCM_STREAM_CAPTURE.
  * @mgr_port: first manager data port of the stream, which uses one port for
- *	each channel. Only for controllers with local manager data ports.
+ *	each channel. Use SLIM_MGR_PORT_NONE for hostless peripheral links.
  */
 struct slim_stream_config {
 	unsigned int rate;

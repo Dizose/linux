@@ -392,6 +392,19 @@ static int wcn36xx_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 			 */
 			if (wcn->sw_scan_channel)
 				wcn36xx_smd_end_scan(wcn, wcn->sw_scan_channel);
+			/* A scan on the operating channel did not announce
+			 * sleep. Reopen it before actually leaving the AP.
+			 */
+			if (wcn->sw_scan_init && wcn->sw_scan_local &&
+			    ch != wcn->sw_scan_opchannel) {
+				ret = wcn36xx_smd_finish_scan(wcn,
+							      HAL_SYS_MODE_SCAN,
+							      wcn->sw_scan_vif);
+				if (ret) {
+					mutex_unlock(&wcn->conf_mutex);
+					return -EIO;
+				}
+			}
 			if (!wcn->sw_scan_init) {
 				/* This can fail if we are unable to notify the
 				 * operating channel.
@@ -709,6 +722,13 @@ static void wcn36xx_sw_scan_complete(struct ieee80211_hw *hw,
 		wcn36xx_smd_finish_scan(wcn, HAL_SYS_MODE_SCAN,
 					wcn->sw_scan_vif);
 	}
+	/* Do not carry a failed END or FINISH over to a new scan. */
+	if (wcn->is_jfvelte) {
+		wcn->sw_scan_init = false;
+		wcn->sw_scan_channel = 0;
+		wcn->sw_scan_local = false;
+		wcn->sw_scan_vif = NULL;
+	}
 	wcn->sw_scan = false;
 	wcn->sw_scan_opchannel = 0;
 }
@@ -856,6 +876,10 @@ static void wcn36xx_bss_info_changed(struct ieee80211_hw *hw,
 
 	if (changed & BSS_CHANGED_ASSOC) {
 		vif_priv->is_joining = false;
+		if (wcn->is_jfvelte) {
+			vif_priv->bmps_fail_ct = 0;
+			vif_priv->bmps_retry_after = 0;
+		}
 		if (vif->cfg.assoc) {
 			struct ieee80211_sta *sta;
 			struct wcn36xx_sta *sta_priv;
@@ -1512,6 +1536,7 @@ static int wcn36xx_platform_get_resources(struct wcn36xx *wcn,
 		return -EINVAL;
 	}
 
+	wcn->is_jfvelte = of_machine_is_compatible("samsung,jfvelte");
 	wcn->is_pronto = !!of_device_is_compatible(mmio_node, "qcom,pronto");
 	wcn->is_pronto_v3 = !!of_device_is_compatible(mmio_node, "qcom,pronto-v3-pil");
 

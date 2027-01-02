@@ -67,6 +67,7 @@ struct ext_mdm {
 
 	/* The HSIC host the modem sits on. */
 	struct device *usb_host;
+	bool keep_host;
 
 	struct mutex lock;
 	enum mdm_state state;
@@ -93,7 +94,7 @@ static void ext_mdm_reconnect(struct ext_mdm *mdm)
 {
 	int ret;
 
-	if (!mdm->usb_host)
+	if (!mdm->usb_host || mdm->keep_host)
 		return;
 
 	ret = device_reprobe(mdm->usb_host);
@@ -284,6 +285,7 @@ static int ext_mdm_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mdm->dev = dev;
+	mdm->keep_host = of_machine_is_compatible("samsung,jfvelte");
 	mdm->state = MDM_OFF;
 	platform_set_drvdata(pdev, mdm);
 	INIT_WORK(&mdm->status_work, ext_mdm_status_work);
@@ -309,8 +311,9 @@ static int ext_mdm_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(mdm->ap2mdm_wakeup),
 				     "ap2mdm-wakeup\n");
 
-	/* Released here; power-on toggles it anyway. */
-	mdm->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	/* Hold reset on jfvelte until the power-on sequence. */
+	mdm->reset = devm_gpiod_get(dev, "reset", mdm->keep_host ?
+				    GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
 	if (IS_ERR(mdm->reset))
 		return dev_err_probe(dev, PTR_ERR(mdm->reset), "reset\n");
 

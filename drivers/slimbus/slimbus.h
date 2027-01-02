@@ -11,6 +11,8 @@
 #include <linux/completion.h>
 #include <linux/slimbus.h>
 
+bool slim_is_jfvelte(void);
+
 /* Standard values per SLIMbus spec needed by controllers and devices */
 #define SLIM_CL_PER_SUPERFRAME		6144
 #define SLIM_CL_PER_SUPERFRAME_DIV8	(SLIM_CL_PER_SUPERFRAME >> 3)
@@ -510,6 +512,7 @@ int slim_nextdefine_ch(struct slim_stream_runtime *stream, struct slim_port *por
 int slim_control_ch(struct slim_device *sbdev, u8 chan,
 		    enum slim_ch_control chctrl);
 int slim_reconfigure_now(struct slim_device *sbdev);
+int slim_mdm_refresh_locked(struct slim_controller *ctrl, u8 mask);
 
 static inline bool slim_tid_txn(u8 mt, u8 mc)
 {

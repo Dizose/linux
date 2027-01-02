@@ -53,10 +53,13 @@ static int ci_ulpi_write(struct device *dev, u8 addr, u8 val)
 	struct ci_hdrc *ci = dev_get_drvdata(dev);
 	int ret;
 
-	hw_write(ci, OP_ULPI_VIEWPORT, 0xffffffff, ULPI_WRITE | ULPI_WAKEUP);
-	ret = ci_ulpi_wait(ci, ULPI_WAKEUP);
-	if (ret)
-		return ret;
+	/* The always-clocked HSIC viewport accepts RUN directly. */
+	if (!(ci->platdata->flags & CI_HDRC_APQ8064_HSIC)) {
+		hw_write(ci, OP_ULPI_VIEWPORT, 0xffffffff, ULPI_WRITE | ULPI_WAKEUP);
+		ret = ci_ulpi_wait(ci, ULPI_WAKEUP);
+		if (ret)
+			return ret;
+	}
 
 	hw_write(ci, OP_ULPI_VIEWPORT, 0xffffffff,
 		 ULPI_RUN | ULPI_WRITE | ULPI_ADDR(addr) | val);

@@ -20,6 +20,57 @@
 	compatible = "samsung,jfvelte", "qcom,apq8064";
 };
 
+/*
+ * APQ8064AB active clocks from Samsung board-8064-gpu.c. The inherited
+ * 450 MHz is state 0. Keep the 27 MHz parking clock out of cooling maps.
+ */
+&gpu_opp_table {
+	opp-320000000 {
+		opp-hz = /bits/ 64 <320000000>;
+	};
+
+	opp-200000000 {
+		opp-hz = /bits/ 64 <200000000>;
+	};
+
+	opp-128000000 {
+		opp-hz = /bits/ 64 <128000000>;
+	};
+};
+
+/*
+ * No separate calibrated GPU sensor on this board. Share the existing
+ * TSENS 8/9/10 passive trips and hysteresis with CPU cooling. step_wise
+ * limits the GPU to 320/200/128 MHz at the three successive trips.
+ */
+#define JFVE_GPU_COOLING(zone, warm, hot, very_hot)	\
+	zone {						\
+		cooling-maps {				\
+			map-gpu0 {			\
+				trip = <&warm>;		\
+				cooling-device = <&gpu 0 1>; \
+			};				\
+			map-gpu1 {			\
+				trip = <&hot>;		\
+				cooling-device = <&gpu 1 2>; \
+			};				\
+			map-gpu2 {			\
+				trip = <&very_hot>;	\
+				cooling-device = <&gpu 2 3>; \
+			};				\
+		};					\
+	}
+
+/ {
+	thermal-zones {
+		JFVE_GPU_COOLING(cpu1-thermal, cpu_alert1, cpu_hot1, cpu_very_hot1);
+		JFVE_GPU_COOLING(cpu2-thermal, cpu_alert2, cpu_hot2, cpu_very_hot2);
+		JFVE_GPU_COOLING(cpu3-thermal, cpu_alert3, cpu_hot3, cpu_very_hot3);
+	};
+};
+
+#undef JFVE_GPU_COOLING
+
 /* Broadcom Wi-Fi and Bluetooth of the GT-I9505 are not fitted. */
 &wifi_pwrseq {
 	status = "disabled";
@@ -51,8 +102,62 @@
 	};
 };
 
+/*
+ * Samsung board-fusion3-battery.c samples the pack NTC on PM8921 MPP7.
+ * The vendor driver time-shares AMUX6 with the MPP1 board thermistor.
+ * Keep MPP1 on AMUX6 and route MPP7 alone to the unused unity-gain AMUX7.
+ * The PM8921 internal BATT_THERM input is not wired to the pack here.
+ */
+&pm8921_mpps {
+	batt_therm_mpp_state: batt-therm-mpp-state {
+		pins = "mpp7";
+		function = "analog";
+		input-enable;
+		qcom,amux-route = <PMIC_MPP_AMUX_ROUTE_CH7>;
+	};
+};
+
+&pm8921_xoadc {
+	pinctrl-0 = <&app_therm_mpp_state>, <&batt_therm_mpp_state>;
+
+	adc-channel@107 {
+		reg = <0x01 0x07>;
+		label = "JFVE_BATT_THERM";
+	};
+};
+
 &fuel_gauge {
 	interrupts = <61 IRQ_TYPE_EDGE_FALLING>;
+	io-channels = <&pm8921_xoadc 0x01 0x07>;
+	io-channel-names = "temp-raw";
+
+	/* Samsung JFVE_EUR temp_table, XOADC counts and tenths of a degree C. */
+	samsung,temperature-adc-table = <
+		25893 900
+		26142 850
+		26427 800
+		26792 750
+		27188 700
+		27605 650
+		28182 600
+		28748 550
+		29265 500
+		29900 450
+		30981 400
+		31896 350
+		32820 300
+		33956 250
+		35037 200
+		36083 150
+		37180 100
+		38267 50
+		39148 0
+		39916 (-50)
+		40586 (-100)
+		41222 (-150)
+		41573 (-200)
+		41943 (-250)
+	>;
 };
 
 /* Rails as in the vendor board-8064-regulator.c (wcnss_wlan.0 consumers). */
@@ -74,4 +179,30 @@
 		vddpa-supply = <&pm8921_l10>;
 		vdddig-supply = <&pm8921_s1>;
 	};
+};
+
+/* Dedicated HSIC host for the external MDM9215. */
+&usb2 {
+	/* The PHY and calibration clocks must span the link reset. */
+	clocks = <&gcc USB_HSIC_H_CLK>, <&gcc USB_HSIC_SYSTEM_CLK>,
+		 <&gcc USB_HSIC_XCVR_FS_CLK>, <&gcc USB_HSIC_HSIC_CLK>,
+		 <&gcc USB_HSIC_HSIO_CAL_CLK>;
+	clock-names = "iface", "core", "fs", "hsic-phy", "hsic-cal";
+	status = "okay";
+};
+
+/ {
+	modem {
+		status = "okay";
+	};
+};
+
+/* Release GPIO output-enable left by the HSIC sleep state. */
+&hsic_default_state {
+	output-disable;
+};
+
+/* Keep the lines parked until calibration, including during ULPI probe. */
+&usb_hsic_phy {
+	pinctrl-names = "default", "hsic-active";
 };

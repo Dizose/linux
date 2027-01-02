@@ -703,11 +703,16 @@ int wcn36xx_smd_init_scan(struct wcn36xx *wcn, enum wcn36xx_hal_sys_mode mode,
 	mutex_lock(&wcn->hal_mutex);
 	INIT_HAL_MSG(msg_body, WCN36XX_HAL_INIT_SCAN_REQ);
 
+	/* Riva needs scan mode to receive other BSS beacons, even on
+	 * the current channel. Only signal sleep when leaving it.
+	 */
+	wcn->sw_scan_local = wcn->is_jfvelte && wcn->sw_scan_opchannel &&
+			     WCN36XX_HW_CHANNEL(wcn) == wcn->sw_scan_opchannel;
 	msg_body.mode = mode;
 	if (vif_priv->bss_index != WCN36XX_HAL_BSS_INVALID_IDX) {
 		/* Notify BSSID with null DATA packet */
 		msg_body.frame_type = 2;
-		msg_body.notify = 1;
+		msg_body.notify = !wcn->sw_scan_local;
 		msg_body.scan_entry.bss_index[0] = vif_priv->bss_index;
 		msg_body.scan_entry.active_bss_count = 1;
 	}
@@ -806,10 +811,11 @@ int wcn36xx_smd_finish_scan(struct wcn36xx *wcn,
 	INIT_HAL_MSG(msg_body, WCN36XX_HAL_FINISH_SCAN_REQ);
 
 	msg_body.mode = mode;
-	msg_body.oper_channel = WCN36XX_HW_CHANNEL(wcn);
+	msg_body.oper_channel = wcn->sw_scan_local ? wcn->sw_scan_opchannel :
+				WCN36XX_HW_CHANNEL(wcn);
 	if (vif_priv->bss_index != WCN36XX_HAL_BSS_INVALID_IDX) {
 		/* Notify BSSID with null data packet */
-		msg_body.notify = 1;
+		msg_body.notify = !wcn->sw_scan_local;
 		msg_body.frame_type = 2;
 		msg_body.scan_entry.bss_index[0] = vif_priv->bss_index;
 		msg_body.scan_entry.active_bss_count = 1;
@@ -830,8 +836,15 @@ int wcn36xx_smd_finish_scan(struct wcn36xx *wcn,
 		wcn36xx_err("hal_finish_scan response failed err=%d\n", ret);
 		goto out;
 	}
-	wcn->sw_scan_init = false;
 out:
+	/* Riva can reject FINISH with a positive HAL status (e.g. 29).
+	 * On jfvelte, require INIT before the next START even if scanning
+	 * resumes inside the same mac80211 request. Keep the error visible.
+	 */
+	if (!ret || (wcn->is_jfvelte && ret > 0)) {
+		wcn->sw_scan_init = false;
+		wcn->sw_scan_local = false;
+	}
 	mutex_unlock(&wcn->hal_mutex);
 	return ret;
 }

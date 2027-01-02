@@ -88,15 +88,28 @@ static int ehci_ci_reset(struct usb_hcd *hcd)
 	struct ehci_hcd *ehci = hcd_to_ehci(hcd);
 	int ret;
 
+	/* APQ8064 expects HSIC calibration before the EHCI reset. */
+	if (ci->platdata->flags & CI_HDRC_APQ8064_HSIC) {
+		ret = ci->platdata->notify_event(ci, CI_HDRC_CONTROLLER_RESET_EVENT);
+		if (ret)
+			return ret;
+	}
+
 	ret = ehci_setup(hcd);
-	if (ret)
+	if (ret) {
+		if (ci->platdata->flags & CI_HDRC_APQ8064_HSIC)
+			ci->platdata->notify_event(ci, CI_HDRC_CONTROLLER_STOPPED_EVENT);
 		return ret;
+	}
 
 	ehci->need_io_watchdog = 0;
 
-	if (ci->platdata->notify_event) {
+	if (ci->platdata->flags & CI_HDRC_APQ8064_HSIC) {
+		hw_phymode_configure(ci);
+		hw_write(ci, OP_USBMODE, USBMODE_CM, USBMODE_CM_HC);
+	} else if (ci->platdata->notify_event) {
 		ret = ci->platdata->notify_event(ci,
-				CI_HDRC_CONTROLLER_RESET_EVENT);
+					CI_HDRC_CONTROLLER_RESET_EVENT);
 		if (ret)
 			return ret;
 	}

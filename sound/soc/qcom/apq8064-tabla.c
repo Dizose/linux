@@ -15,6 +15,7 @@
 enum {
 	TABLA_LINK_PLAYBACK,
 	TABLA_LINK_CAPTURE,
+	TABLA_LINK_VOICE,
 	TABLA_NUM_LINKS
 };
 
@@ -273,7 +274,16 @@ static int apq8064_tabla_probe(struct platform_device *pdev)
 		ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
 		if (ret)
 			return ret;
-		card->num_links = TABLA_NUM_LINKS;
+		card->num_links = TABLA_LINK_CAPTURE + 1;
+		if (of_machine_is_compatible("samsung,jfvelte")) {
+			struct snd_soc_dai_link *voice = &priv->links[TABLA_LINK_VOICE];
+
+			apq8064_tabla_fill_link(priv, codec_node, TABLA_LINK_VOICE,
+					"Voice Stub", APQ8064_VOICE_DAI,
+					"tabla_voice");
+			voice->ignore_pmdown_time = true;
+			card->num_links = TABLA_NUM_LINKS;
+		}
 	}
 	ret = devm_snd_soc_register_component(dev, &apq8064_slim_component,
 					      apq8064_slim_dais,
